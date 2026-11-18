@@ -11,7 +11,7 @@ Rules, when the AI calls the Agent / Task tool:
   model: in its frontmatter and it is not inherit: allowed (the type itself names a model)
 - anything else: blocked once, with a note asking for a model (and effort if needed); the same call with a model passes.
 A reminder, not a security line: any error lets the call through (a broken hook must never stop subagents).
-Logic as reviewed upstream on 2026-11-18 (sha256 6df6af28...); only this header differs.
+The checks are unchanged from the reviewed original; only this header and the wording of the note differ.
 """
 import glob
 import json
@@ -65,7 +65,7 @@ def main():
     if stype and type_has_model(stype, str(data.get("cwd") or "")):
         allow()
     msg = (
-        "[HOOK:subagent-model] 開子代理前要明確選模型（凱 2026-11-18：額度燒太快，照模型分級規則）。\n"
+        "[HOOK:subagent-model] 開子代理前要明確選模型（照模型分級規則省額度）。\n"
         "請在這次 Agent 呼叫加上 model：機械提取／格式化／讀檔整理＝haiku；一般審查／搬運／寫普通 code＝sonnet；"
         "難判斷／設計／debug＝opus。需要的話一併加 effort（low／medium／high）。\n"
         "加上 model 後重送同一個呼叫就會放行；fork 類型與已在定義裡指定模型的子代理類型不受影響。"
