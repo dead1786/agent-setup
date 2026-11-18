@@ -38,13 +38,13 @@ $TaskName  = 'agent-watchdog'
 # the remote helper's Claude session (same account) that receives the setup report; it renames itself to this with /rename
 $Coordinator = if ($env:AGENT_SETUP_COORDINATOR) { $env:AGENT_SETUP_COORDINATOR } else { 'agent-coordinator' }
 # helper files, pinned to one commit and checked by SHA-256 (a CDN cache can never hand out another version)
-$PinCommit = '06863b23cba629c7d73a5a8023a99fbae385362a'
+$PinCommit = '51495ea084e2f9b7159f9834b927079b62805fcf'
 $PinFiles  = [ordered]@{
-    'tgterm.py'                  = 'c2121f7431e2f21defd4635d90982fa0d48f5bce516d4eb14a6c1ab28155a19f'
+    'tgterm.py'                  = '36ccfe3b1bd4a2fda13b5b93e150e9234e824b2938281581485f153fd99ced08'
     'winsend.py'                 = '0089b099a5196819cb891a6339dc03508f23204743adaff4517979e8295e5fa1'
     'skills/winsend/SKILL.md'    = '1f52e2fc29145ab7fa1ca4ac1a39eac9910b5b49306cce2716e452ffd7ada891'
     'skills/memory-rag/SKILL.md' = '21a521973b965eb624b0a1853e01299aefadbc1a2d793ca3bd3ac8cd6fb0de55'
-    'guard.py'                   = '9dce00eb931f4e60612592e79d8ef2e59bf3b74d19768c1120b8bdda85620d45'
+    'guard.py'                   = '61b73a83abcff9f227b07837dc31a9db28b3d8b9d4f0cb755071227347fc6480'
     'vault.py'                   = '8fb57011f09d148973543555d24cd457e3b770a17c6455d51145168af9e58f86'
     'winject/__init__.py'        = 'f25abb6cb808cdcde896f4980571bd33f15adf8c2faec6fa39ff178f9c7c8153'
     'winject/common.py'          = '6aeafb77f1b54e2e01f38491199287ed8d83dc370382234b7c21ba1ac3878426'
@@ -56,9 +56,9 @@ $PinFiles  = [ordered]@{
     'skills/winject/SKILL.md'    = '7404bc6e6c504c85041e16b332920f104fc8e93abfd17140e2d6290b1d2ea964'
     'skills/alarm-system/SKILL.md' = '93768832ac6e7934dec7a09b911ba568f8e7bfc7379827c534467169dc7b6cf7'
     'skills/watchdog-alert/SKILL.md' = '9e581cee142485368943405746d44d29170c69cf87c93f9785af03d772b4f8e9'
-    'rules-sections.md'          = '92e483cff0022e4649946199b8f7c764ecbdf96239a1cc0423d27e8afed7424a'
-    'statusline.sh'              = 'pending-pin'
-    'hooks/subagent-model-required.py' = 'pending-pin'
+    'rules-sections.md'          = '4768bd3c085d8ea9c77cc97fb5b610390d447f8cbd8a98bd5c2cd6087b2bfb0b'
+    'statusline.sh'              = '0f4ebbeeb58e4b44f71ca48ef3da143565b0bb28b432277be0d2bbf0e71bb66d'
+    'hooks/subagent-model-required.py' = 'e84daae1116bb1001d8f989010d0aa683183032c18c6d7c8ed4ee587a4d9091d'
 }
 $Skills = @('winsend', 'memory-rag', 'winject', 'alarm-system', 'watchdog-alert')
 $script:PathAdded = @()
