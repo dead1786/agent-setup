@@ -139,7 +139,7 @@ WILDCARD_DELETE = re.compile(r'(?:^|[\s(&;])(?:rm(?:\.exe)?|remove-item|ri|del|e
 PS_VALUE_FLAGS ={"-erroraction", "-ea", "-include", "-exclude", "-filter", "-warningaction", "-wa"}
 
 # files that keep the AI running or hold secrets
-AGENT_FILES = r'(?:tgterm\.py|guard\.py|winsend\.py|vault\.py|run-agent\.ps1|handoff\.ps1|installed\.json|agent-login-url|guard\.log)'
+AGENT_FILES = r'(?:tgterm\.py|guard\.py|winsend\.py|vault\.py|run-agent\.ps1|handoff\.ps1|installed\.json|agent-login-url|guard\.log|subagent-model-required\.py)'
 SECRET_PATHS = re.compile(
     r'(?:^|[/\s"\'])\.ssh(?:/(?!config\b|known_hosts\b|[^\s"\'/]*\.pub\b)|$|[\s"\'])|/\.claude/\.credentials\.json|\.credentials\.json|/\.codex/auth\.json|oauth_creds\.json|'
     r'google_accounts\.json|/\.gemini/[^\s"\']*(?:token|credential)|c:/ai/\.agent/config\.json|'
@@ -802,11 +802,12 @@ def selftest_allow_once():
 
 
 # ---------------------------------------------------------------- install / remove
-def hook_cmd(mode):
-    """paths without spaces and with forward slashes work in cmd, PowerShell and Git Bash alike"""
+def hook_cmd(mode, utf8=False):
+    """paths without spaces and with forward slashes work in cmd, PowerShell and Git Bash alike. utf8: -X utf8 for
+    code that prints its JSON with print() (the subagent hook), which a cp950 console would garble"""
     py, me = sys.executable.replace("\\", "/"), os.path.abspath(__file__).replace("\\", "/")
     q = lambda p: '"%s"' % p if " " in p else p
-    return "%s %s %s" % (q(py), q(me), mode)
+    return "%s %s%s %s" % (q(py), "-X utf8 " if utf8 else "", q(me), mode)
 
 
 def load_cfg(path):
@@ -825,6 +826,13 @@ def save_cfg(path, data):
     os.replace(tmp, path)
 
 
+# Claude only: "a subagent must have its model chosen" (hooks/subagent-model-required.py beside this file). Settings
+# call it as `guard.py subagent`: an entry that names guard.py is ours (strip_ours, also in older versions of this file),
+# and a missing hook file (rolled back, deleted) lets the call through instead of failing it
+SUBAGENT_HOOK = os.path.join(BASE, "hooks", "subagent-model-required.py")
+SUBAGENT_MATCHER = "Agent|Task"
+
+
 def strip_ours(groups):
     """drop our handlers from a list of matcher groups, keep everything the user had"""
     keep = []
@@ -833,6 +841,12 @@ def strip_ours(groups):
         if hs:
             keep.append(dict(g, hooks=hs))
     return keep
+
+
+def has_own_subagent_hook(groups):
+    """the owner already runs a subagent-model hook of their own: do not add a second one"""
+    return any("subagent-model-required" in str(h.get("command", "")).lower()
+               for g in groups or [] for h in g.get("hooks", []) if isinstance(h, dict))
 
 
 def configure(ai, add):
@@ -877,6 +891,9 @@ def configure(ai, add):
             if matcher:
                 group = {"matcher": matcher, "hooks": [handler]}
             hooks.setdefault(event, []).append(group)
+        if ai == "claude" and os.path.exists(SUBAGENT_HOOK) and not has_own_subagent_hook(hooks.get("PreToolUse")):
+            hooks.setdefault("PreToolUse", []).append({"matcher": SUBAGENT_MATCHER, "hooks": [
+                {"type": "command", "command": hook_cmd("subagent", utf8=True), "timeout": 10}]})
     if not hooks:
         cfg.pop("hooks", None)
     save_cfg(path, cfg)
@@ -891,10 +908,27 @@ def main():
         for ai in sys.argv[2:] or ["claude", "codex", "gemini"]:
             print("%s %s: %s" % (mode, ai, configure(ai, mode == "install")))
         return
+    if mode == "subagent":
+        subagent()
+        return
     try:
         {"pre": pre, "prompt": prompt, "invoke": invoke}.get(mode, pre)()
     except Exception as e:                             # never break the AI because of a guard bug
         log("ERROR %s: %r" % (mode, e))
+
+
+def subagent():
+    """the subagent-model hook, run as it is (it reads stdin, prints its answer and exits); no file = let it through"""
+    if not os.path.exists(SUBAGENT_HOOK):
+        return
+    import runpy
+    try:
+        runpy.run_path(SUBAGENT_HOOK, run_name="__main__")
+    except SystemExit as e:
+        if e.code not in (None, 0):                    # the hook only ever allows (0); anything else must not block
+            log("subagent hook exit %r" % (e.code,))
+    except Exception as e:
+        log("ERROR subagent: %r" % e)
 
 
 if __name__ == "__main__":
