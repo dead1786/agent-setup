@@ -529,8 +529,10 @@ if ($NeedClaude -and $statusSrc -and (Test-Path $statusSrc)) { Write-Text $Statu
 # tgterm config first: the managed rules sections below are rendered from it (the updater re-renders them the same way)
 $mode = if ($prevCfg -and $prevCfg.mode) { [string]$prevCfg.mode } else { 'console' }
 # Claude's Remote Control name (claude.ai / the phone app list this computer under it): fixed, so it never changes with
-# the conversation. Default the computer name; a reinstall keeps the old value; "" turns it off (see 使用說明)
-$rcName = if ($prevCfg -and $prevCfg.PSObject.Properties['remote_control']) { $prevCfg.remote_control } else { [string]$env:COMPUTERNAME }
+# the conversation. Default the AI's name (question 2), or the computer name when that cannot be used (starts with -);
+# a reinstall keeps the old value; "" turns it off (see 使用說明)
+$rcName = if ($prevCfg -and $prevCfg.PSObject.Properties['remote_control']) { $prevCfg.remote_control }
+          elseif ($agentName -and $agentName -notmatch '^-') { $agentName } else { [string]$env:COMPUTERNAME }
 $cfg = [ordered]@{ agent_name = $agentName; ai = $ai; root = $Root; token = $tgToken; owner_id = $ownerId; bot = $botName; prefix = '[TG] '; mode = $mode
     remote_control = $rcName; uv = $UvExe; rules_vars = [ordered]@{ user = $userName; bot = $botName; tg = $tg; agent = $agentName; lang = $lang } }
 Write-Text $CfgPath ($cfg | ConvertTo-Json)
@@ -618,21 +620,24 @@ while ($true) {
     switch ('__AI__') {
         'claude' {
             $a = @('--dangerously-skip-permissions', '--name', $name)
-            # fixed Remote Control name (config.json "remote_control"; "" = off): without it the name follows the conversation
+            # fixed Remote Control name (config.json "remote_control"): without it the name follows the conversation
             # and other devices cannot find this one. Claude quitting right away twice with it: start without it from then on
             $rcOff = Join-Path $agentDir 'remote-control-off'
             if ($quick -eq 0) { Remove-Item $rcOff -Force -ErrorAction SilentlyContinue }
             if ($quick -ge 2 -and -not (Test-Path $rcOff)) { Set-Content -Path $rcOff -Value 'claude quit right after starting with --remote-control' -Encoding UTF8 }
-            $rc = [string]$env:COMPUTERNAME
+            # the name: config "remote_control" (true or missing = the AI's name; "" / false = off); a name that cannot be used
+            # (empty after cleaning, or starting with -) falls back to the computer name
+            $rc = $name; $rcUse = $true
             try {
                 $c = Get-Content (Join-Path $agentDir 'config.json') -Raw -Encoding UTF8 | ConvertFrom-Json
                 if ($c.PSObject.Properties['remote_control']) {
                     $v = $c.remote_control
-                    $rc = if ($v -is [bool]) { if ($v) { [string]$env:COMPUTERNAME } else { '' } } elseif ($null -eq $v) { '' } else { [string]$v }
+                    if ($v -is [bool]) { $rcUse = $v } elseif ($null -eq $v -or [string]$v -eq '') { $rcUse = $false } else { $rc = [string]$v }
                 }
             } catch {}
-            $rc = ($rc -replace '[\x00-\x1f"`]', '').Trim()
-            if ($rc -and $rc -notmatch '^-' -and -not (Test-Path $rcOff)) { $a += @('--remote-control', $rc) }
+            $rc = ([string]$rc -replace '[\x00-\x1f"`]', '').Trim()
+            if (-not $rc -or $rc -match '^-') { $rc = ([string]$env:COMPUTERNAME -replace '[\x00-\x1f"`]', '').Trim() }
+            if ($rcUse -and $rc -and $rc -notmatch '^-' -and -not (Test-Path $rcOff)) { $a += @('--remote-control', $rc) }
             if ($resume -and (Get-ChildItem (Join-Path $HOME '.claude\projects\C--AI') -Filter '*.jsonl' -ErrorAction SilentlyContinue)) { $a += '--continue' }
             & claude @a
         }

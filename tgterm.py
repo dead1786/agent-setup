@@ -1225,11 +1225,16 @@ def quota_command(cfg, arg=""):
 
 
 def remote_control_name(cfg):
-    """the fixed Remote Control name run-agent.ps1 starts Claude with ("" = off); same cleaning as run-agent.ps1"""
-    name = cfg.get("remote_control") if "remote_control" in cfg else True
-    if name is True:                                    # missing, or true: the computer name
-        name = os.environ.get("COMPUTERNAME", "")
-    name = re.sub(r'[\x00-\x1f"`]', "", str(name) if name not in (None, False) else "").strip()
+    """the fixed Remote Control name run-agent.ps1 starts Claude with, same rules: config "remote_control" (true or
+    missing = the AI's name, "" / false / null = off); a name that cannot be used (empty after cleaning, or starting
+    with -) falls back to the computer name. "" = off"""
+    v = cfg.get("remote_control", True)
+    if v is False or v is None or v == "":
+        return ""
+    clean = lambda x: re.sub(r'[\x00-\x1f"`]', "", str(x if x is not None else "")).strip()
+    name = clean(cfg.get("agent_name")) if v is True else clean(v)
+    if not name or name.startswith("-"):
+        name = clean(os.environ.get("COMPUTERNAME", ""))
     return "" if name.startswith("-") else name
 
 
@@ -2055,21 +2060,24 @@ CLAUDE_COPIES = {"statusline.sh": (".claude", "agent-setup-statusline.sh")}
 # new lines after this exact Claude start line (a run-agent.ps1 changed there, or one that has it already, is left alone)
 RUN_AGENT = os.path.join(BASE, "run-agent.ps1")
 RUN_AGENT_CLAUDE = "            $a = @('--dangerously-skip-permissions', '--name', $name)\n"
-RUN_AGENT_RC = r'''            # fixed Remote Control name (config.json "remote_control"; "" = off): without it the name follows the conversation
+RUN_AGENT_RC = r'''            # fixed Remote Control name (config.json "remote_control"): without it the name follows the conversation
             # and other devices cannot find this one. Claude quitting right away twice with it: start without it from then on
             $rcOff = Join-Path $agentDir 'remote-control-off'
             if ($quick -eq 0) { Remove-Item $rcOff -Force -ErrorAction SilentlyContinue }
             if ($quick -ge 2 -and -not (Test-Path $rcOff)) { Set-Content -Path $rcOff -Value 'claude quit right after starting with --remote-control' -Encoding UTF8 }
-            $rc = [string]$env:COMPUTERNAME
+            # the name: config "remote_control" (true or missing = the AI's name; "" / false = off); a name that cannot be used
+            # (empty after cleaning, or starting with -) falls back to the computer name
+            $rc = $name; $rcUse = $true
             try {
                 $c = Get-Content (Join-Path $agentDir 'config.json') -Raw -Encoding UTF8 | ConvertFrom-Json
                 if ($c.PSObject.Properties['remote_control']) {
                     $v = $c.remote_control
-                    $rc = if ($v -is [bool]) { if ($v) { [string]$env:COMPUTERNAME } else { '' } } elseif ($null -eq $v) { '' } else { [string]$v }
+                    if ($v -is [bool]) { $rcUse = $v } elseif ($null -eq $v -or [string]$v -eq '') { $rcUse = $false } else { $rc = [string]$v }
                 }
             } catch {}
-            $rc = ($rc -replace '[\x00-\x1f"`]', '').Trim()
-            if ($rc -and $rc -notmatch '^-' -and -not (Test-Path $rcOff)) { $a += @('--remote-control', $rc) }
+            $rc = ([string]$rc -replace '[\x00-\x1f"`]', '').Trim()
+            if (-not $rc -or $rc -match '^-') { $rc = ([string]$env:COMPUTERNAME -replace '[\x00-\x1f"`]', '').Trim() }
+            if ($rcUse -and $rc -and $rc -notmatch '^-' -and -not (Test-Path $rcOff)) { $a += @('--remote-control', $rc) }
 '''
 REQ_OK = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.\-\[\],<>=!~]*")
 UPDATE_FLAGS = ("check", "rollback", "telegram", "no_restart", "no_notify", "stage2", "locked", "force")
@@ -3042,11 +3050,16 @@ def selftest_remote_control():
     env = os.environ.get("COMPUTERNAME")
     os.environ["COMPUTERNAME"] = "PC-1"
     try:
-        assert remote_control_name({}) == "PC-1" and remote_control_name({"remote_control": True}) == "PC-1"
-        assert remote_control_name({"remote_control": "小星\x07"}) == "小星"
-        for off in ("", False, None, "-x", "  "):
-            assert remote_control_name({"remote_control": off}) == "", off
+        assert remote_control_name({"agent_name": "小星"}) == "小星"                  # missing: the AI's name
+        assert remote_control_name({"agent_name": "小星", "remote_control": True}) == "小星"
+        assert remote_control_name({}) == "PC-1" and remote_control_name({"agent_name": "-x"}) == "PC-1"
+        assert remote_control_name({"agent_name": "小星", "remote_control": "客廳\x07電腦"}) == "客廳電腦"
+        for bad in ("-x", "  ", '"'):                                               # unusable: the computer name
+            assert remote_control_name({"agent_name": "小星", "remote_control": bad}) == "PC-1", bad
+        for off in ("", False, None):
+            assert remote_control_name({"agent_name": "小星", "remote_control": off}) == "", off
         assert remote_control_text({"ai": "codex"}) is None and remote_control_text({"ai": "claude"}) == "遙控名字：PC-1"
+        assert remote_control_text({"ai": "claude", "agent_name": "小星"}) == "遙控名字：小星"
         assert remote_control_text({"ai": "claude", "remote_control": ""}) == "遙控名字：沒開"
     finally:
         if env is None:
