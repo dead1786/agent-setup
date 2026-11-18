@@ -57,6 +57,8 @@ $PinFiles  = [ordered]@{
     'skills/alarm-system/SKILL.md' = '93768832ac6e7934dec7a09b911ba568f8e7bfc7379827c534467169dc7b6cf7'
     'skills/watchdog-alert/SKILL.md' = '9e581cee142485368943405746d44d29170c69cf87c93f9785af03d772b4f8e9'
     'rules-sections.md'          = '92e483cff0022e4649946199b8f7c764ecbdf96239a1cc0423d27e8afed7424a'
+    'statusline.sh'              = 'pending-pin'
+    'hooks/subagent-model-required.py' = 'pending-pin'
 }
 $Skills = @('winsend', 'memory-rag', 'winject', 'alarm-system', 'watchdog-alert')
 $script:PathAdded = @()
@@ -518,31 +520,19 @@ if ($NeedClaude) {
         Merge-Json (Join-Path $HOME '.claude.json') ([ordered]@{ hasCompletedOnboarding = $true; projects = $projects })
     }
 }
-$statusline = @'
-#!/usr/bin/env bash
-export PATH="$HOME/bin:$PATH"
-input=$(cat)
-reset=$'\033[0m'; green=$'\033[32m'; yellow=$'\033[33m'; red=$'\033[31m'
-model=$(echo "$input" | jq -r '.model.display_name // "Unknown"')
-used_pct=$(echo "$input" | jq -r '.context_window.used_percentage // 0'); used_int=${used_pct%.*}; used_int=${used_int:-0}
-bar=""; for ((i=0; i<used_int/10; i++)); do bar+="█"; done; for ((i=used_int/10; i<10; i++)); do bar+="░"; done
-if [ "$used_int" -lt 50 ]; then bc=$green; elif [ "$used_int" -lt 80 ]; then bc=$yellow; else bc=$red; fi
-pct_str() { local v=$1; [ -z "$v" ] && { echo "—"; return; }; v=${v%.*}; v=${v:-0}; local c=$green; [ "$v" -ge 50 ] && c=$yellow; [ "$v" -ge 80 ] && c=$red; echo "${c}${v}%${reset}"; }
-five=$(echo "$input" | jq -r '.rate_limits.five_hour.used_percentage // empty')
-seven=$(echo "$input" | jq -r '.rate_limits.seven_day.used_percentage // empty')
-resets=$(echo "$input" | jq -r '.rate_limits.five_hour.resets_at // 0'); remain=$(( ${resets%.*} - $(date +%s) ))
-five_str="5h: $(pct_str "$five")"; if [ -n "$five" ] && [ "$remain" -gt 0 ]; then five_str="$five_str ($((remain/3600))時$(((remain%3600)/60))分後重置)"; fi
-dur=$(echo "$input" | jq -r '.cost.total_duration_ms // 0'); dur=$(( ${dur%.*} / 1000 ))
-echo "🤖 ${model} │ 💭 ${bc}${bar}${reset} ${used_int}%"
-echo "📊 ${five_str} │ 7d: $(pct_str "$seven") │ ⏱️ $((dur/60))分$((dur%60))秒"
-'@
-if ($NeedClaude) { Write-Text $StatusScript $statusline -Lf }
+# the status line (model, context, 5h / 7d quota) is the pinned statusline.sh; it also saves the weekly quota to
+# C:\AI\.agent\quota.json for the Telegram /status pace line. A dry run reads it from AGENT_SETUP_DRYRUN_SRC.
+$statusSrc = if (-not $DryRun) { Join-Path $AgentDir 'statusline.sh' } elseif ($env:AGENT_SETUP_DRYRUN_SRC) { Join-Path $env:AGENT_SETUP_DRYRUN_SRC 'statusline.sh' } else { $null }
+if ($NeedClaude -and $statusSrc -and (Test-Path $statusSrc)) { Write-Text $StatusScript ([IO.File]::ReadAllText($statusSrc, $Utf8)) -Lf }
 
 # ---------------------------------------------------------------- 5. the agent: rules (name + personality) and memory
 # tgterm config first: the managed rules sections below are rendered from it (the updater re-renders them the same way)
 $mode = if ($prevCfg -and $prevCfg.mode) { [string]$prevCfg.mode } else { 'console' }
+# Claude's Remote Control name (claude.ai / the phone app list this computer under it): fixed, so it never changes with
+# the conversation. Default the computer name; a reinstall keeps the old value; "" turns it off (see 使用說明)
+$rcName = if ($prevCfg -and $prevCfg.PSObject.Properties['remote_control']) { $prevCfg.remote_control } else { [string]$env:COMPUTERNAME }
 $cfg = [ordered]@{ agent_name = $agentName; ai = $ai; root = $Root; token = $tgToken; owner_id = $ownerId; bot = $botName; prefix = '[TG] '; mode = $mode
-    uv = $UvExe; rules_vars = [ordered]@{ user = $userName; bot = $botName; tg = $tg; agent = $agentName; lang = $lang } }
+    remote_control = $rcName; uv = $UvExe; rules_vars = [ordered]@{ user = $userName; bot = $botName; tg = $tg; agent = $agentName; lang = $lang } }
 Write-Text $CfgPath ($cfg | ConvertTo-Json)
 if ($null -ne $tgBase) { Write-Text (Join-Path $AgentDir 'tgterm-state.json') ((@{ offset = $tgBase }) | ConvertTo-Json) }
 
@@ -628,6 +618,21 @@ while ($true) {
     switch ('__AI__') {
         'claude' {
             $a = @('--dangerously-skip-permissions', '--name', $name)
+            # fixed Remote Control name (config.json "remote_control"; "" = off): without it the name follows the conversation
+            # and other devices cannot find this one. Claude quitting right away twice with it: start without it from then on
+            $rcOff = Join-Path $agentDir 'remote-control-off'
+            if ($quick -eq 0) { Remove-Item $rcOff -Force -ErrorAction SilentlyContinue }
+            if ($quick -ge 2 -and -not (Test-Path $rcOff)) { Set-Content -Path $rcOff -Value 'claude quit right after starting with --remote-control' -Encoding UTF8 }
+            $rc = [string]$env:COMPUTERNAME
+            try {
+                $c = Get-Content (Join-Path $agentDir 'config.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+                if ($c.PSObject.Properties['remote_control']) {
+                    $v = $c.remote_control
+                    $rc = if ($v -is [bool]) { if ($v) { [string]$env:COMPUTERNAME } else { '' } } elseif ($null -eq $v) { '' } else { [string]$v }
+                }
+            } catch {}
+            $rc = ($rc -replace '[\x00-\x1f"`]', '').Trim()
+            if ($rc -and $rc -notmatch '^-' -and -not (Test-Path $rcOff)) { $a += @('--remote-control', $rc) }
             if ($resume -and (Get-ChildItem (Join-Path $HOME '.claude\projects\C--AI') -Filter '*.jsonl' -ErrorAction SilentlyContinue)) { $a += '--continue' }
             & claude @a
         }
@@ -701,6 +706,7 @@ $gs = (& $py (Join-Path $agentDir 'guard.py') selftest 2>&1) -join ' '
 Result 'guard selftest' ($LASTEXITCODE -eq 0) $gs
 $hookCfg = switch ($ai) { 'claude' { Join-Path $HOME '.claude\settings.json' } 'codex' { Join-Path $HOME '.codex\hooks.json' } 'gemini' { Join-Path $HOME '.gemini\config\hooks.json' } }
 Result 'guard hooks registered' ((Test-Path $hookCfg) -and ((Get-Content $hookCfg -Raw -Encoding UTF8) -match 'guard\.py')) $hookCfg
+if ($ai -eq 'claude') { Result 'subagent model hook' ((Test-Path $hookCfg) -and ((Get-Content $hookCfg -Raw -Encoding UTF8) -match 'guard\.py subagent|subagent-model-required')) 'Agent|Task' }
 $wj = (& $py (Join-Path $agentDir 'winject\cli.py') selftest --dir $env:TEMP 2>&1) -join ' '
 Result 'winject selftest' ($LASTEXITCODE -eq 0) $wj
 $skillOk = @('winsend', 'memory-rag', 'winject', 'alarm-system', 'watchdog-alert' | Where-Object { -not (Test-Path (Join-Path $agentDir "skills\$_\SKILL.md")) }).Count -eq 0
@@ -994,6 +1000,7 @@ Say ''
 Say '安裝完成，接下來會自動進行：' 'Green'
 Say "  1. 「$agentName」的視窗已經開著（關掉也會在 1 分鐘內自己重開）。" 'Green'
 if ($ai -eq 'gemini') { Say '  2. Antigravity 第一次啟動會要你登入，請用你自己的 Google 帳號。' 'Yellow' }
+if ($ai -eq 'claude' -and $rcName -is [string] -and $rcName.Trim()) { Say "  *. 手機 Claude App／claude.ai/code 的遙控（Remote Control）清單裡，這台固定叫「$rcName」。" 'Green' }
 if ($tg) { Say "  *. 檢查時會傳一句「安裝測試成功」到你的 Telegram（@$botName），這是正常的。" 'Green' }
 if ($remote) {
     Say '  這個視窗會變成「安裝助理」，自動檢查並主動回報給遠端協助者；協助者確認沒問題後，它會自己結束並自動登出安裝者的 Claude 帳號。' 'Green'

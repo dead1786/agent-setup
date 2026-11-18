@@ -96,7 +96,8 @@ if ($keepMemory) {
 }
 
 # 3. put back the settings the installer changed (needs the installer's Python, so before C:\AI goes)
-# the safety guard's hooks first: only our entries go, hooks the user added stay
+# the safety guard's hooks first (with the "subagent must name a model" hook, also `guard.py ...`): only our entries
+# go, hooks the user added stay
 $guard = Join-Path $AgentDir 'guard.py'
 if ((Test-Path $Py) -and (Test-Path $guard)) { & $Py $guard remove | Out-Host }
 if ((Test-Path $Py) -and (Test-Path $Tgterm)) {
