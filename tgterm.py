@@ -827,11 +827,13 @@ COMMANDS = [("status", "AI 狀態"), ("stop", "中斷 AI 正在做的事"), ("re
             ("allow", "放行安全防護剛擋下的動作一次"), ("update", "更新輔助程式（/update 還原＝退回上一版）"),
             ("stream", "回覆逐字顯示 開／關（預設關）"), ("topics", "回在你傳訊息的主題 開／關"),
             ("vault", "密碼庫：存網站帳密給 AI 幫你登入，AI 看不到密碼（/密碼 看用法）"),
+            ("quota", "週額度配速：照時間該用多少、之後每天能用多少（Claude）"),
             ("help", "指令說明")]
 HIDDEN_COMMANDS = ("rollback",)                         # not in the Telegram menu: /還原 or /update 還原
 ALIASES = {"狀態": "status", "停": "stop", "停止": "stop", "重開": "restart", "新對話": "new",
            "畫面": "screen", "截圖": "screen", "允許": "allow", "放行": "allow", "說明": "help",
-           "更新": "update", "還原": "rollback", "串流": "stream", "主題": "topics", "密碼": "vault", "密碼庫": "vault"}
+           "更新": "update", "還原": "rollback", "串流": "stream", "主題": "topics", "密碼": "vault", "密碼庫": "vault",
+           "額度": "quota", "週額度": "quota"}
 # /vault /密碼 /密碼庫, also with a full-width slash or no space before the sub-command ("/密碼新增 …"): the text may
 # hold a password, so it is matched loosely and handled before anything else (see vault_command)
 VAULT_TEXT = re.compile(r"[/／]\s*(?:vault|密碼)", re.I)
@@ -941,9 +943,13 @@ def command(cfg, name, arg=""):
         pid = agent_pid()
         sent = time.strftime("%m/%d %H:%M", time.localtime(os.path.getmtime(LAST_SENT))) if os.path.exists(LAST_SENT) else "還沒有"
         busy = "（還在處理你上一則訊息）" if _awaiting["since"] else ""
-        send(cfg, "AI 視窗：%s%s\n最後一次回覆：%s\n自動重開：%s\n%s\n版本：%s" % (
+        extra = [x for x in (remote_control_text(cfg), safe_quota_line(cfg)) if x]
+        send(cfg, "AI 視窗：%s%s\n最後一次回覆：%s\n自動重開：%s\n%s\n%s版本：%s" % (
             "運作中" if pid else "沒有開著（1 分鐘內會自動重開）", busy, sent,
-            "暫停中" if os.path.exists(PAUSED) else "開啟", toggles_text(cfg), version_text()))
+            "暫停中" if os.path.exists(PAUSED) else "開啟", toggles_text(cfg),
+            "".join(x + "\n" for x in extra), version_text()))
+    elif name == "quota":
+        send(cfg, quota_command(cfg, arg))
     elif name in TOGGLES:
         send(cfg, toggle_reply(cfg, name, set_toggle(cfg, name, arg)))
     elif name in ("update", "rollback"):
@@ -984,7 +990,8 @@ def help_text():
             "\n".join("/%s  %s" % c for c in COMMANDS) +
             "\n/update 檢查  只看有沒有新版" +
             "\n/stream 開｜關、/topics 開｜關  直接指定（不加就是切換）" +
-            "\n（也可以打中文：/狀態 /停 /重開 /新對話 /畫面 /允許 /更新 /還原 /串流 /主題 /密碼）")
+            "\n/額度 週六 14:00  改週額度的重置時間；/額度 關｜開  週額度提醒" +
+            "\n（也可以打中文：/狀態 /停 /重開 /新對話 /畫面 /允許 /更新 /還原 /串流 /主題 /密碼 /額度）")
 
 
 def toggles_text(cfg):
@@ -1006,6 +1013,236 @@ def toggle_reply(cfg, name, on):
     return "跟著主題回覆：已開啟，你在哪個主題傳訊息，AI 就回在哪個主題。" + (
         "\n（你的機器人還沒開主題模式，所以目前只有一個聊天室；想分主題，先到 @BotFather 幫機器人開啟主題模式）"
         if bot is False else "")
+
+
+# ---------------------------------------------------------------- weekly quota pace (Claude Code only)
+# statusline.sh writes QUOTA each time Claude draws its status line: {"seven_day": % of the weekly quota used,
+# "resets_at": Claude's next weekly reset (epoch seconds or an ISO time; may be missing), "ts": epoch}. The pace line
+# compares that with how far the week has gone: 5 points ahead of the pace = 注意, 10 = 危險. The week starts at
+# Claude's own reset time when it gives one, else at config "quota_reset" (the owner sets it with /額度 週六 14:00;
+# default Saturday 14:00, local time). No file, a broken one, or one from before the last reset: nothing is shown or sent.
+QUOTA = os.path.join(BASE, "quota.json")
+QUOTA_STATE = os.path.join(BASE, "quota-state.json")
+WEEK = 7 * 86400
+QUOTA_WARN, QUOTA_DANGER = 5.0, 10.0                   # points ahead of the pace line
+QUOTA_REPEAT = 12 * 3600                               # the same level is not sent again within 12 hours
+QUOTA_FRESH = 30 * 60                                  # notes only from a snapshot this recent
+QUOTA_DEFAULT_RESET = "週六 14:00"
+QUOTA_LEVELS = ("正常", "注意", "危險")
+WEEKDAY_NAMES = "一二三四五六日"
+_WEEKDAYS = dict({c: i for i, c in enumerate(WEEKDAY_NAMES)}, 天=6, mon=0, tue=1, wed=2, thu=3, fri=4, sat=5, sun=6)
+RESET_RE = re.compile(r"\s*(?:週|周|星期|禮拜)?\s*([一二三四五六日天]|mon|tue|wed|thu|fri|sat|sun)[a-z]*\.?\s*"
+                      r"(\d{1,2})\s*(?:[:：點]\s*(\d{1,2})?)?\s*分?\s*", re.I)
+
+
+def parse_reset(text):
+    """'週六 14:00' / '星期日 9點' / 'sat 14:30' -> (weekday 0=Monday, hour, minute); None when it is not such a time"""
+    m = RESET_RE.fullmatch(str(text or ""))
+    if not m:
+        return None
+    day, hour, minute = _WEEKDAYS[m.group(1).lower()], int(m.group(2)), int(m.group(3) or 0)
+    return (day, hour, minute) if hour < 24 and minute < 60 else None
+
+
+def reset_text(r):
+    return "週%s %02d:%02d" % (WEEKDAY_NAMES[r[0]], r[1], r[2])
+
+
+def reset_setting(cfg):
+    return parse_reset(cfg.get("quota_reset")) or parse_reset(QUOTA_DEFAULT_RESET)
+
+
+def epoch_of(v):
+    """a reset time as Claude Code gives it (epoch seconds or milliseconds, or an ISO time) -> epoch seconds or None"""
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, (int, float)):
+        return float(v) / (1000.0 if v > 1e11 else 1.0) if v > 0 else None
+    if isinstance(v, str) and v.strip():
+        import datetime as dt
+        try:
+            return dt.datetime.fromisoformat(v.strip().replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            return None
+    return None
+
+
+def week_start(at, cfg, resets_at=None):
+    """(start of the quota week that holds `at`, "claude" | "setting")"""
+    end = epoch_of(resets_at)
+    if end:
+        while end <= at:                                # a reset time already past: the next one
+            end += WEEK
+        while end - WEEK > at:
+            end -= WEEK
+        return end - WEEK, "claude"
+    import datetime as dt
+    day, hour, minute = reset_setting(cfg)
+    t = dt.datetime.fromtimestamp(at)
+    r = (t - dt.timedelta(days=(t.weekday() - day) % 7)).replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if r > t:
+        r -= dt.timedelta(days=7)
+    return r.timestamp(), "setting"
+
+
+def quota_pace(cfg, now=None, fresh_only=False):
+    """the pace numbers, or None when there is nothing trustworthy to say"""
+    q = load_json(QUOTA, None)
+    if not isinstance(q, dict):
+        return None
+    used, ts = q.get("seven_day"), q.get("ts")
+    if isinstance(used, bool) or not isinstance(used, (int, float)) or isinstance(ts, bool) or not isinstance(ts, (int, float)):
+        return None
+    now = time.time() if now is None else now
+    if ts > now + 300 or (fresh_only and now - ts > QUOTA_FRESH):
+        return None
+    start, source = week_start(ts, cfg, q.get("resets_at"))
+    if now >= start + WEEK:                             # the quota has reset since: no number for this week yet
+        return None
+    used = max(0.0, float(used))
+    expected = 100.0 * min(max((now - start) / WEEK, 0.0), 1.0)
+    ahead = used - expected
+    days_left = max((start + WEEK - now) / 86400, 1 / 24)   # the last hour counts as an hour (no division by zero)
+    level = 2 if ahead >= QUOTA_DANGER else 1 if ahead >= QUOTA_WARN else 0
+    return {"used": used, "expected": expected, "ahead": ahead, "days_left": days_left, "ts": ts, "source": source,
+            "daily_left": max(100.0 - used, 0.0) / days_left, "level": level, "week_start": start, "resets": start + WEEK}
+
+
+def quota_line(cfg, now=None):
+    """週額度 71%｜應用 55%｜超前 16 危險｜之後每天 9%  (None without data)"""
+    p = quota_pace(cfg, now)
+    if not p:
+        return None
+    a = p["ahead"]
+    gap = ("超前 %.0f" % a) if a >= 0.5 else ("落後 %.0f" % -a) if a <= -0.5 else "剛好"
+    old = (time.time() if now is None else now) - p["ts"] > QUOTA_FRESH
+    return "週額度 %.0f%%｜應用 %.0f%%｜%s %s｜之後每天 %.0f%%%s" % (
+        p["used"], p["expected"], gap, QUOTA_LEVELS[p["level"]], p["daily_left"],
+        "（%s 的資料）" % time.strftime("%m/%d %H:%M", time.localtime(p["ts"])) if old else "")
+
+
+def safe_quota_line(cfg):
+    """/status must answer even if the quota file is odd"""
+    try:
+        return quota_line(cfg)
+    except Exception as e:
+        log("quota line: %r" % e)
+        return None
+
+
+def quota_alert_text(p):
+    return ("%s\n已用 %.0f%%，照時間這時候應該用到 %.0f%%（超前 %.0f）\n之後每天最多用 %.0f%%，才撐得到 %s 重置（還有 %.1f 天）\n"
+            "/額度 看詳情" % ("🔴 週額度｜危險" if p["level"] == 2 else "⚠️ 週額度｜注意", p["used"], p["expected"],
+                            p["ahead"], p["daily_left"], time.strftime("%m/%d %H:%M", time.localtime(p["resets"])),
+                            p["days_left"]))
+
+
+def quota_decide(state, p, now):
+    """-> (new state, send a note now?). A note when the pace enters 注意 / 危險 (not when it drops from 危險 to 注意);
+    the same level at most once in QUOTA_REPEAT; back to 正常 starts over, and so does a new week"""
+    state = state if isinstance(state, dict) else {}
+    try:
+        same_week = abs(float(state.get("week_start") or 0) - p["week_start"]) <= 3600
+    except (TypeError, ValueError):
+        same_week = False
+    if not same_week or not isinstance(state.get("alerted"), dict):
+        state = {"week_start": p["week_start"], "level": 0, "alerted": {}}
+    lv, last = p["level"], state["alerted"].get(str(p["level"]))
+    try:
+        prev = int(state.get("level") or 0)
+        waited = last is None or now - float(last) >= QUOTA_REPEAT
+    except (TypeError, ValueError):
+        prev, waited = 0, True
+    due = lv > 0 and lv >= prev and waited
+    state["level"] = lv
+    if lv == 0:
+        state["alerted"] = {}
+    return state, due
+
+
+def quota_watch(cfg, now=None):
+    """the watchdog, every minute: one silent Telegram note when the weekly pace enters 注意 / 危險"""
+    if not (cfg.get("token") and cfg.get("owner_id")) or cfg.get("quota_alert") is False:
+        return
+    now = time.time() if now is None else now
+    p = quota_pace(cfg, now, fresh_only=True)
+    if not p:
+        return
+    before = load_json(QUOTA_STATE, None)
+    state, due = quota_decide(json.loads(json.dumps(before)) if isinstance(before, dict) else None, p, now)
+    try:
+        retry_at = float(state.get("retry_at") or 0)
+    except (TypeError, ValueError):
+        retry_at = 0
+    if due and now >= retry_at:
+        try:
+            tg(cfg, "sendMessage", _timeout=30, chat_id=cfg["owner_id"], text=quota_alert_text(p),
+               disable_notification="true")
+            state["alerted"][str(p["level"])] = now
+            state.pop("retry_at", None)
+            log("quota note (%s, %.0f%% used)" % (QUOTA_LEVELS[p["level"]], p["used"]), WATCHDOG_LOG)
+        except Exception as e:                          # offline: try again in 10 minutes, quietly
+            state["retry_at"] = now + 600
+            log("quota note not sent: %r" % e, WATCHDOG_LOG)
+    if state != before:                                 # every minute: write only when something changed
+        save_json(QUOTA_STATE, state)
+
+
+def quota_command(cfg, arg=""):
+    """/quota (/額度): the pace line and its settings; /額度 週六 14:00 sets the reset time; /額度 關｜開 the notes"""
+    arg = (arg or "").strip()
+    if arg.lower() in ON_WORDS or arg.lower() in OFF_WORDS:
+        disk = load_cfg()
+        disk["quota_alert"] = cfg["quota_alert"] = arg.lower() in ON_WORDS
+        save_json(CFG, disk)
+        return "週額度提醒：已%s。" % ("開啟（進入注意／危險時會無聲通知你一次）" if disk["quota_alert"] else
+                                    "關閉（/額度 還是看得到配速）")
+    if arg:
+        r = parse_reset(arg)
+        if not r:
+            return "看不懂這個時間。寫法例：/額度 週六 14:00（重置時間在 claude.ai 的「設定 → 用量」頁看得到）"
+        disk = load_cfg()
+        disk["quota_reset"] = cfg["quota_reset"] = reset_text(r)
+        save_json(CFG, disk)
+        return "週額度重置時間改成 %s（Claude 自己有給重置時間時，以 Claude 的為準）。\n%s" % (
+            reset_text(r), safe_quota_line(cfg) or "（還沒有用量資料）")
+    try:
+        p = quota_pace(cfg)
+    except Exception as e:
+        log("quota: %r" % e)
+        p = None
+    line = safe_quota_line(cfg)
+    lines = [line or "還沒有週額度資料：Claude 畫出狀態列之後才會有（只有 Claude 有；Codex／Antigravity 沒有）。"]
+    if p:
+        lines.append("本週重置：%s（%s）" % (time.strftime("%m/%d %H:%M", time.localtime(p["resets"])),
+                                       "Claude 給的時間" if p["source"] == "claude" else "照設定 " + reset_text(reset_setting(cfg))))
+    else:
+        lines.append("重置時間設定：%s" % reset_text(reset_setting(cfg)))
+    lines.append("提醒：%s（超前配速 5 個百分點＝注意、10＝危險，各無聲通知一次，同一級 12 小時內不重複）"
+                 % ("開" if cfg.get("quota_alert") is not False else "關"))
+    lines.append("改重置時間：/額度 週六 14:00　關掉提醒：/額度 關")
+    return "\n".join(lines)
+
+
+def remote_control_name(cfg):
+    """the fixed Remote Control name run-agent.ps1 starts Claude with ("" = off); same cleaning as run-agent.ps1"""
+    name = cfg.get("remote_control") if "remote_control" in cfg else True
+    if name is True:                                    # missing, or true: the computer name
+        name = os.environ.get("COMPUTERNAME", "")
+    name = re.sub(r'[\x00-\x1f"`]', "", str(name) if name not in (None, False) else "").strip()
+    return "" if name.startswith("-") else name
+
+
+def remote_control_text(cfg):
+    """/status: the name other devices list this AI under (Claude only)"""
+    if cfg.get("ai") != "claude":
+        return None
+    name = remote_control_name(cfg)
+    if not name:
+        return "遙控名字：沒開"
+    if os.path.exists(os.path.join(BASE, "remote-control-off")):
+        return "遙控名字：%s（Claude 帶著它啟動失敗，這次先沒開；AI 視窗正常用完重開後會再試）" % name
+    return "遙控名字：%s" % name
 
 
 # ---------------------------------------------------------------- password vault (vault.py beside this file)
@@ -1491,6 +1728,10 @@ def watchdog():
         fire_reminders(cfg)
     except Exception:
         log("reminders: " + traceback.format_exc(), WATCHDOG_LOG)
+    try:
+        quota_watch(cfg)
+    except Exception:                                   # a quota note is never worth stopping the watchdog for
+        log("quota: " + traceback.format_exc(), WATCHDOG_LOG)
     if not agent_pid():
         lock = os.path.join(BASE, "watchdog.lock")
         if not (os.path.exists(lock) and time.time() - os.path.getmtime(lock) < 90):
@@ -1660,7 +1901,7 @@ SECTION_LINE = re.compile(r"^\{\{([#^])(\w+)\}\}\n(.*?)^\{\{/\2\}\}(?:\n|\Z)", r
 SECTION = re.compile(r"\{\{([#^])(\w+)\}\}(.*?)\{\{/\2\}\}", re.S)
 VAR = re.compile(r"\{\{(\w+)\}\}")
 LABELS = {"telegram": "Telegram", "reminders": "提醒與排程", "manuals": "說明書", "guard": "安全防護",
-          "vault": "密碼庫", "first-meeting": "第一次見面"}
+          "vault": "密碼庫", "first-meeting": "第一次見面", "safety": "外部內容與自我保護", "desktop": "桌面操作"}
 
 
 def fill(text, values):
@@ -1808,12 +2049,34 @@ BACKUPS = os.path.join(BASE, "backup")
 STAGING = os.path.join(BASE, "update-staging")
 KEEP_BACKUPS = 3
 SKILL_REL = re.compile(r"^skills/([A-Za-z0-9_-]+)/SKILL\.md$")
+# helper files that also have a copy where Claude Code uses them (Claude only, and only where the installer put one)
+CLAUDE_COPIES = {"statusline.sh": (".claude", "agent-setup-statusline.sh")}
+# run-agent.ps1 is written by the installer, not shipped: installs from before the fixed Remote Control name get the
+# new lines after this exact Claude start line (a run-agent.ps1 changed there, or one that has it already, is left alone)
+RUN_AGENT = os.path.join(BASE, "run-agent.ps1")
+RUN_AGENT_CLAUDE = "            $a = @('--dangerously-skip-permissions', '--name', $name)\n"
+RUN_AGENT_RC = r'''            # fixed Remote Control name (config.json "remote_control"; "" = off): without it the name follows the conversation
+            # and other devices cannot find this one. Claude quitting right away twice with it: start without it from then on
+            $rcOff = Join-Path $agentDir 'remote-control-off'
+            if ($quick -eq 0) { Remove-Item $rcOff -Force -ErrorAction SilentlyContinue }
+            if ($quick -ge 2 -and -not (Test-Path $rcOff)) { Set-Content -Path $rcOff -Value 'claude quit right after starting with --remote-control' -Encoding UTF8 }
+            $rc = [string]$env:COMPUTERNAME
+            try {
+                $c = Get-Content (Join-Path $agentDir 'config.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+                if ($c.PSObject.Properties['remote_control']) {
+                    $v = $c.remote_control
+                    $rc = if ($v -is [bool]) { if ($v) { [string]$env:COMPUTERNAME } else { '' } } elseif ($null -eq $v) { '' } else { [string]$v }
+                }
+            } catch {}
+            $rc = ($rc -replace '[\x00-\x1f"`]', '').Trim()
+            if ($rc -and $rc -notmatch '^-' -and -not (Test-Path $rcOff)) { $a += @('--remote-control', $rc) }
+'''
 REQ_OK = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.\-\[\],<>=!~]*")
 UPDATE_FLAGS = ("check", "rollback", "telegram", "no_restart", "no_notify", "stage2", "locked", "force")
 SUGGEST_HEAD = ("# 規則檔更新建議（版本 %s）\n\n"
                 "這是新版會寫進規則檔的段落。你的規則檔是舊版格式（沒有 agent-setup 標記），所以更新程式沒有動它。\n"
                 "請 AI 跟目前的規則檔比對、說明差在哪裡；主人同意後，用下面的段落取代規則檔裡對應的段落"
-                "（Telegram、提醒與排程、說明書、安全防護、密碼庫、第一次見面），保留主人自己加的內容，"
+                "（Telegram、提醒與排程、說明書、安全防護、外部內容與自我保護、桌面操作、密碼庫、第一次見面），保留主人自己加的內容，"
                 "並保留每段前後的 agent-setup 標記，之後的更新才能自動套用。\n\n")
 NEWSEC_HEAD = ("# 規則檔新版段落（版本 %s）\n\n"
                "規則檔裡這幾段被改過（或拿掉了），所以更新程式沒有覆蓋。請 AI 跟規則檔裡同名的段落比對、說明差在哪裡；"
@@ -1988,6 +2251,8 @@ def plan_files(m, installed, ai, home):
         skill = SKILL_REL.match(rel)
         if skill and ai == "claude":
             dests.append(os.path.join(home, ".claude", "skills", skill.group(1), "SKILL.md"))
+        if rel in CLAUDE_COPIES and ai == "claude" and os.path.exists(os.path.join(home, *CLAUDE_COPIES[rel])):
+            dests.append(os.path.join(home, *CLAUDE_COPIES[rel]))
         for dest in dests:
             cur = sha_of(dest)
             if cur == want:
@@ -2261,7 +2526,24 @@ def rules_lines(r, told, cfg):
 
 
 def file_label(rel, dest):
-    return rel if dest == agent_copy(rel) else "Claude 的 %s 說明書" % SKILL_REL.match(rel).group(1)
+    if dest == agent_copy(rel):
+        return rel
+    skill = SKILL_REL.match(rel)
+    return "Claude 的 %s 說明書" % skill.group(1) if skill else "Claude 的狀態列（%s）" % os.path.basename(dest)
+
+
+def plan_run_agent(ai, path=None):
+    """{'path', 'text', 'bom', 'crlf'} when run-agent.ps1 should get the fixed Remote Control name, else None"""
+    path = path or RUN_AGENT
+    if ai != "claude" or not os.path.exists(path):
+        return None
+    try:
+        text, bom, crlf = read_text(path)
+    except (OSError, ValueError):
+        return None
+    if "--remote-control" in text or text.count(RUN_AGENT_CLAUDE) != 1:
+        return None
+    return {"path": path, "text": text.replace(RUN_AGENT_CLAUDE, RUN_AGENT_CLAUDE + RUN_AGENT_RC), "bom": bom, "crlf": crlf}
 
 
 def rollback_hint():
@@ -2356,6 +2638,7 @@ def update_run(cfg, o):
             template = f.read()
     old_ok = all(act != "keep" for rel, dest, act in plan if rel == "rules-sections.md")
     rules = plan_rules(cfg, installed, template, short_version(m["version"]), old_ok)
+    runner = plan_run_agent(ai)
 
     record = dict(installed, version=m["version"], updated=time.strftime("%Y-%m-%dT%H:%M:%S"))
     record["file_hashes"] = dict(installed.get("file_hashes") or {})
@@ -2371,6 +2654,10 @@ def update_run(cfg, o):
     stale = [dest + ".new" for rel, dest, act in plan if act != "keep" and os.path.exists(dest + ".new")]
     stale += rules.get("stale", [])
     paths = [d for d, _ in writes] + [p for p in (rules["path"] if rules.get("text") else None, rules.get("side")) if p]
+    # the same installs have no "remote_control" in config.json yet: write the default there, so the owner sees the
+    # line to change (使用說明); config.json goes into the backup like every other file the update writes
+    rc_default = runner is not None and "remote_control" not in (load_json(CFG, None) or {})
+    paths += ([runner["path"]] if runner else []) + ([CFG] if rc_default else [])
     bdir = new_backup_dir()
     save_backup(bdir, {"from": frm, "to": m["version"], "time": time.strftime("%Y-%m-%d %H:%M:%S")},
                 paths + stale + [INSTALLED])
@@ -2384,6 +2671,13 @@ def update_run(cfg, o):
             write_text(rules["path"], rules["text"], rules["bom"], rules["crlf"])
         if rules.get("side"):
             write_text(rules["side"], rules["side_text"])
+        if runner:
+            write_text(runner["path"], runner["text"], runner["bom"], runner["crlf"])
+        if rc_default:
+            disk = load_cfg()
+            disk.setdefault("remote_control", remote_control_name(disk))
+            save_json(CFG, disk)
+            cfg["remote_control"] = disk["remote_control"]
         save_json(INSTALLED, record)
     except Exception as e:
         log(traceback.format_exc(), UPDATE_LOG)
@@ -2397,6 +2691,10 @@ def update_run(cfg, o):
         shutil.rmtree(os.path.join(BACKUPS, old), ignore_errors=True)
     shutil.rmtree(os.path.join(STAGING, "files"), ignore_errors=True)
     extra = [safely("套件", ensure_requirements, cfg, m["requirements"]), safely("安全防護", reinstall_guard, ai)]
+    if runner:
+        name = remote_control_name(cfg)
+        extra.append("AI 視窗啟動設定：加上固定的遙控名字%s（AI 視窗下次重開才生效%s）" % (
+            "「%s」" % name if name else "（目前設定是不開）", "；Telegram 打 /restart 馬上重開" if cfg.get("token") else ""))
     if not o["no_restart"]:
         extra.append(safely("背景程式", restart_background, cfg))
     kept = [(rel, dest) for rel, dest, act in plan if act == "keep"]
@@ -2639,7 +2937,154 @@ def selftest():
     selftest_search_ignore()
     selftest_kept_update()
     selftest_telegram()
+    selftest_quota()
+    selftest_remote_control()
     print("selftest ok")
+
+
+def selftest_quota():
+    """weekly quota pace: reset-time parsing, the week math, the /status line, when a note goes out (temp files only;
+    Telegram is never called: tg is swapped for a recorder)"""
+    import datetime as dt, tempfile
+    global QUOTA, QUOTA_STATE, CFG, WATCHDOG_LOG, tg
+    assert parse_reset("週六 14:00") == (5, 14, 0) and parse_reset("星期日 9點") == (6, 9, 0)
+    assert parse_reset("sat 14:30") == (5, 14, 30) and parse_reset("Saturday 8") == (5, 8, 0) and parse_reset("六 14：05") == (5, 14, 5)
+    assert parse_reset("週八 14:00") is None and parse_reset("週六 25:00") is None and parse_reset("") is None
+    assert parse_reset(None) is None and reset_text((5, 14, 0)) == "週六 14:00"
+    assert reset_setting({}) == (5, 14, 0) and reset_setting({"quota_reset": "亂寫"}) == (5, 14, 0)
+    assert reset_setting({"quota_reset": "週一 09:30"}) == (0, 9, 30)
+    assert epoch_of(1763000000) == 1763000000.0 and epoch_of(1763000000000) == 1763000000.0 and epoch_of(True) is None
+    assert epoch_of("2026-11-21T06:00:00Z") == dt.datetime(2026, 11, 21, 6, tzinfo=dt.timezone.utc).timestamp()
+    assert epoch_of("not a time") is None and epoch_of(0) is None and epoch_of(None) is None
+    sat14 = dt.datetime(2026, 11, 14, 14, 0).timestamp()                # a Saturday 14:00, local time
+    wed = dt.datetime(2026, 11, 18, 2, 0).timestamp()                   # 3.5 days later
+    assert week_start(wed, {}) == (sat14, "setting")
+    assert week_start(sat14, {}) == (sat14, "setting") and week_start(sat14 - 1, {})[0] == sat14 - WEEK
+    assert week_start(wed, {}, sat14 + WEEK) == (sat14, "claude")
+    assert week_start(wed, {}, sat14) == (sat14, "claude")                 # a reset time already past: the next one
+    assert week_start(wed, {}, sat14 + 3 * WEEK) == (sat14, "claude")      # too far ahead: rolled back
+    saved = (QUOTA, QUOTA_STATE, CFG, WATCHDOG_LOG, tg)
+    d = tempfile.mkdtemp()
+    QUOTA, QUOTA_STATE, CFG, WATCHDOG_LOG = (os.path.join(d, n) for n in ("quota.json", "qs.json", "config.json", "w.log"))
+    sent = []
+    tg = lambda cfg, method, _timeout=70, **params: sent.append((method, params)) or {"ok": True}
+    try:
+        cfg = {"token": "x", "owner_id": 1}
+        assert quota_pace(cfg, wed) is None and quota_line(cfg, wed) is None    # no file: nothing, no error
+        for bad in ("[]", '{"seven_day": "71", "ts": 1}', '{"seven_day": true, "ts": 1}', "not json"):
+            with open(QUOTA, "w", encoding="utf-8") as f:
+                f.write(bad)
+            assert quota_pace(cfg, wed) is None, bad
+        save_json(QUOTA, {"seven_day": 71, "resets_at": None, "ts": wed - 60})
+        p = quota_pace(cfg, wed)
+        assert round(p["expected"]) == 50 and round(p["ahead"]) == 21 and p["level"] == 2 and p["source"] == "setting", p
+        assert round(p["daily_left"], 1) == round(29 / 3.5, 1), p
+        assert quota_line(cfg, wed) == "週額度 71%｜應用 50%｜超前 21 危險｜之後每天 8%", quota_line(cfg, wed)
+        save_json(QUOTA, {"seven_day": 30, "ts": wed - 2 * 3600})
+        line = quota_line(cfg, wed)
+        assert line.startswith("週額度 30%｜應用 50%｜落後 20 正常｜之後每天 20%（") and line.endswith("的資料）"), line
+        assert quota_pace(cfg, wed, fresh_only=True) is None                  # 2 h old: no note from it
+        save_json(QUOTA, {"seven_day": 90, "ts": sat14 - 60})                 # from before this week's reset
+        assert quota_pace(cfg, wed) is None
+        save_json(QUOTA, {"seven_day": 90, "ts": wed + 3600})                 # from the future (a clock jump)
+        assert quota_pace(cfg, wed) is None
+        save_json(QUOTA, {"seven_day": 56, "resets_at": "2026-11-21T06:00:00Z", "ts": wed - 60})
+        p = quota_pace(cfg, wed)
+        assert p["source"] == "claude" and p["resets"] == epoch_of("2026-11-21T06:00:00Z") and p["level"] in (0, 1, 2)
+        # notes: 注意 / 危險 once, the same level not again within 12 h, back to 正常 starts over
+        pace = lambda lv, ws=sat14: {"level": lv, "week_start": ws}
+        st, due = quota_decide(None, pace(1), wed)
+        assert due
+        st["alerted"]["1"] = wed
+        assert not quota_decide(dict(st, alerted=dict(st["alerted"])), pace(1), wed + 3600)[1]
+        assert quota_decide(dict(st, alerted=dict(st["alerted"])), pace(1), wed + 12 * 3600)[1]
+        st2, due = quota_decide(dict(st, alerted=dict(st["alerted"])), pace(2), wed + 60)
+        assert due and st2["level"] == 2                                     # up to 危險: its own note
+        st2["alerted"]["2"] = wed + 60
+        assert not quota_decide(dict(st2, alerted=dict(st2["alerted"])), pace(1), wed + 120)[1]   # back down: quiet
+        st3, due = quota_decide(dict(st2, alerted=dict(st2["alerted"])), pace(0), wed + 180)
+        assert not due and st3["alerted"] == {} and quota_decide(st3, pace(1), wed + 240)[1]
+        assert quota_decide(dict(st, alerted={"1": wed}), pace(1, sat14 + WEEK), wed + WEEK)[1]  # a new week
+        assert quota_decide({"week_start": "x", "alerted": []}, pace(1), wed)[1]              # a broken state file
+        # the watchdog step: sends once, quietly, then stays quiet
+        save_json(QUOTA, {"seven_day": 71, "ts": wed - 60})
+        quota_watch(cfg, wed)
+        assert len(sent) == 1 and sent[0][0] == "sendMessage" and sent[0][1]["disable_notification"] == "true", sent
+        assert sent[0][1]["text"].startswith("🔴 週額度｜危險") and "/額度" in sent[0][1]["text"], sent
+        quota_watch(cfg, wed + 60)
+        assert len(sent) == 1
+        quota_watch(dict(cfg, quota_alert=False), wed + 13 * 3600)
+        quota_watch({"owner_id": 1}, wed + 13 * 3600)                         # no Telegram: nothing
+        assert len(sent) == 1
+        os.remove(QUOTA_STATE)
+        tg = lambda *a, **k: (_ for _ in ()).throw(OSError("offline"))
+        quota_watch(cfg, wed)                                                  # offline: no error, retry later
+        assert load_json(QUOTA_STATE, {})["retry_at"] == wed + 600 and "not sent" in load_text(WATCHDOG_LOG)
+        os.remove(QUOTA)
+        quota_watch(cfg, wed)                                                  # no data: silent
+        # /額度: settings land in config.json
+        save_json(CFG, {"token": "x", "owner_id": 1})
+        c = load_cfg()
+        assert "週二 08:00" in quota_command(c, "週二 8:00") and load_cfg()["quota_reset"] == "週二 08:00"
+        assert "看不懂" in quota_command(c, "明天") and load_cfg()["quota_reset"] == "週二 08:00"
+        assert "關閉" in quota_command(c, "關") and load_cfg()["quota_alert"] is False and c["quota_alert"] is False
+        assert "開啟" in quota_command(c, "開") and load_cfg()["quota_alert"] is True
+        assert "還沒有週額度資料" in quota_command(c) and "週二 08:00" in quota_command(c)
+    finally:
+        shutil.rmtree(d)
+        QUOTA, QUOTA_STATE, CFG, WATCHDOG_LOG, tg = saved
+    assert ALIASES["額度"] == "quota" and "/額度" in help_text()
+
+
+def selftest_remote_control():
+    """the fixed Remote Control name: /status text, and the update that adds it to an older run-agent.ps1"""
+    import tempfile
+    env = os.environ.get("COMPUTERNAME")
+    os.environ["COMPUTERNAME"] = "PC-1"
+    try:
+        assert remote_control_name({}) == "PC-1" and remote_control_name({"remote_control": True}) == "PC-1"
+        assert remote_control_name({"remote_control": "小星\x07"}) == "小星"
+        for off in ("", False, None, "-x", "  "):
+            assert remote_control_name({"remote_control": off}) == "", off
+        assert remote_control_text({"ai": "codex"}) is None and remote_control_text({"ai": "claude"}) == "遙控名字：PC-1"
+        assert remote_control_text({"ai": "claude", "remote_control": ""}) == "遙控名字：沒開"
+    finally:
+        if env is None:
+            os.environ.pop("COMPUTERNAME", None)
+        else:
+            os.environ["COMPUTERNAME"] = env
+    d = tempfile.mkdtemp()
+    try:
+        path = os.path.join(d, "run-agent.ps1")
+        old = "switch ('claude') {\n    'claude' {\n" + RUN_AGENT_CLAUDE + "            & claude @a\n    }\n}\n"
+        write_text(path, old, bom=True)
+        assert plan_run_agent("codex", path) is None and plan_run_agent("claude", os.path.join(d, "none")) is None
+        r = plan_run_agent("claude", path)
+        assert r["bom"] and not r["crlf"] and r["text"] == old.replace(RUN_AGENT_CLAUDE, RUN_AGENT_CLAUDE + RUN_AGENT_RC), r
+        assert "'--remote-control', $rc" in r["text"] and r["text"].index(RUN_AGENT_RC) > r["text"].index(RUN_AGENT_CLAUDE)
+        write_text(path, r["text"], bom=True)
+        assert plan_run_agent("claude", path) is None                         # already there: once only
+        write_text(path, old.replace("'--name', $name", "'--name', $name, '--remote-control', $name"), bom=True)
+        assert plan_run_agent("claude", path) is None                         # added by hand: left alone
+        write_text(path, old.replace("$name)", "$name, '--verbose')"), bom=True)
+        assert plan_run_agent("claude", path) is None                         # changed there: left alone
+        write_text(path, old, crlf=True)
+        r = plan_run_agent("claude", path)
+        assert r and r["crlf"] and not r["bom"]
+        # the Claude status line copy is refreshed with the helper files (only where the installer put one)
+        home = os.path.join(d, "home")
+        m = {"files": {"statusline.sh": "1" * 64, "tgterm.py": "2" * 64}, "known": {"statusline.sh": ["3" * 64]}}
+        dests = [dest for rel, dest, _ in plan_files(m, {}, "claude", home) if rel == "statusline.sh"]
+        assert dests == [agent_copy("statusline.sh")], dests
+        claude_copy = os.path.join(home, ".claude", "agent-setup-statusline.sh")
+        write_text(claude_copy, "#!/usr/bin/env bash\n")
+        plan = plan_files(m, {}, "claude", home)
+        assert [(r_, a) for r_, dst, a in plan if dst == claude_copy] == [("statusline.sh", "keep")], plan
+        assert [dst for rel, dst, _ in plan_files(m, {}, "codex", home) if rel == "statusline.sh"] == [agent_copy("statusline.sh")]
+        assert file_label("statusline.sh", claude_copy) == "Claude 的狀態列（agent-setup-statusline.sh）"
+        assert file_label("skills/winject/SKILL.md", "x") == "Claude 的 winject 說明書" and file_label("tgterm.py", agent_copy("tgterm.py")) == "tgterm.py"
+    finally:
+        shutil.rmtree(d)
 
 
 def selftest_kept_update():

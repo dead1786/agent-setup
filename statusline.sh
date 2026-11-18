@@ -14,3 +14,13 @@ five_str="5h: $(pct_str "$five")"; if [ -n "$five" ] && [ "$remain" -gt 0 ]; the
 dur=$(echo "$input" | jq -r '.cost.total_duration_ms // 0'); dur=$(( ${dur%.*} / 1000 ))
 echo "🤖 ${model} │ 💭 ${bc}${bar}${reset} ${used_int}%"
 echo "📊 ${five_str} │ 7d: $(pct_str "$seven") │ ⏱️ $((dur/60))分$((dur%60))秒"
+# weekly quota for the Telegram /status pace line: tgterm.py reads this file (nothing here is shown, errors are ignored)
+quota="C:/AI/.agent/quota.json"
+if [ -n "$seven" ] && [ -d "C:/AI/.agent" ]; then
+  tmp="$quota.$$.tmp"
+  if echo "$input" | jq -c '{seven_day: .rate_limits.seven_day.used_percentage, resets_at: (.rate_limits.seven_day.resets_at // null), ts: now}' > "$tmp" 2>/dev/null; then
+    mv -f "$tmp" "$quota" 2>/dev/null
+  fi
+  rm -f "$tmp" 2>/dev/null
+fi
+exit 0
