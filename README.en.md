@@ -20,6 +20,7 @@ This is a starter kit for **trying out** your own personal AI assistant: no codi
 | Self-healing | Reopens the AI window if it is closed and starts again after a reboot |
 | Safety guard | Blocks risky actions such as deleting whole folders, formatting drives, reading credential files or switching the guard off; you allow one at a time with `/allow` on Telegram |
 | Password vault | When it logs in to a site for you, the AI never sees the password; every fill waits for your "Allow" tap on Telegram |
+| Test logins and keys | When it writes code for you, the AI makes its own test accounts and lets programs read keys; it never uses your real passwords or touches live accounts |
 | Updates | `/update` to update, `/還原` (restore) to roll back |
 
 ## You will need
