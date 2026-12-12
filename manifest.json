@@ -1,5 +1,5 @@
 {
-  "version": "51495ea084e2f9b7159f9834b927079b62805fcf",
+  "version": "f651dd4c4ee45c7845097113cd78ba0a07759499",
   "files": {
     "tgterm.py": "36ccfe3b1bd4a2fda13b5b93e150e9234e824b2938281581485f153fd99ced08",
     "winsend.py": "0089b099a5196819cb891a6339dc03508f23204743adaff4517979e8295e5fa1",
@@ -17,7 +17,7 @@
     "skills/winject/SKILL.md": "7404bc6e6c504c85041e16b332920f104fc8e93abfd17140e2d6290b1d2ea964",
     "skills/alarm-system/SKILL.md": "93768832ac6e7934dec7a09b911ba568f8e7bfc7379827c534467169dc7b6cf7",
     "skills/watchdog-alert/SKILL.md": "9e581cee142485368943405746d44d29170c69cf87c93f9785af03d772b4f8e9",
-    "rules-sections.md": "4768bd3c085d8ea9c77cc97fb5b610390d447f8cbd8a98bd5c2cd6087b2bfb0b",
+    "rules-sections.md": "da55c045be9b6b38b7c59c2436db097696239d09bd8075554d6d392d8c8e0f8b",
     "statusline.sh": "0f4ebbeeb58e4b44f71ca48ef3da143565b0bb28b432277be0d2bbf0e71bb66d",
     "hooks/subagent-model-required.py": "e84daae1116bb1001d8f989010d0aa683183032c18c6d7c8ed4ee587a4d9091d"
   },
@@ -100,6 +100,7 @@
       "9e581cee142485368943405746d44d29170c69cf87c93f9785af03d772b4f8e9"
     ],
     "rules-sections.md": [
+      "da55c045be9b6b38b7c59c2436db097696239d09bd8075554d6d392d8c8e0f8b",
       "4768bd3c085d8ea9c77cc97fb5b610390d447f8cbd8a98bd5c2cd6087b2bfb0b",
       "92e483cff0022e4649946199b8f7c764ecbdf96239a1cc0423d27e8afed7424a",
       "2d8aed0ba22ef57b32eb2d143b1ed1a1859f7136f2e0ea95f7cecc6036bb5038",
@@ -120,9 +121,7 @@
     "uiautomation"
   ],
   "notes": [
-    "新功能：開子代理（分身）前一定要選模型，避免額度燒太快",
-    "新功能：遙控名字固定用你取的 AI 名字，重開也不會變",
-    "新功能：/status 顯示週額度配速，用太快會提醒；/額度 可看詳情、改重置時間",
-    "規則補強：密碼設定頁只放大需要的地方；自動開的視窗用完關；有人遠端桌面連著時先問主人"
+    "新規矩：幫你寫程式時，測試帳號由 AI 自己在測試環境建、金鑰讓程式自己讀，不用你的真密碼、不碰正式環境",
+    "正式網站的表單它會先填好別的欄位，只留密碼欄給你貼，攢成一次再找你"
   ]
 }
