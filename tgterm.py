@@ -1232,7 +1232,7 @@ def quota_command(cfg, arg=""):
 # Claude Code only. statusline.sh writes CTX each time Claude draws its status line: {"used": % of the context window,
 # "ts": epoch, "session": id, "transcript": the conversation file}. The watchdog (every minute) walks this, kept in
 # CTX_STATE so nothing is done twice:
-#   watch      used >= config "context_threshold" (default 80), the number is recent (CTX_FRESH) and from the AI window
+#   watch      used >= config "context_threshold" (default 60), the number is recent (CTX_FRESH) and from the AI window
 #              running now, the AI is idle (its conversation file shows the last turn ended, nothing written for
 #              CTX_IDLE) -> a [系統] note asks it to write HANDOFF.md (in its folder) and save memory; Telegram tells
 #              the owner -> reminded
@@ -1244,7 +1244,7 @@ def quota_command(cfg, arg=""):
 # config "context_restart": false (/上下文 關) turns it off. Every failure is logged; the watchdog goes on.
 CTX = os.path.join(BASE, "context.json")
 CTX_STATE = os.path.join(BASE, "context-state.json")
-CTX_DEFAULT, CTX_MIN, CTX_MAX = 80, 50, 95             # threshold, % of the context window
+CTX_DEFAULT, CTX_MIN, CTX_MAX = 60, 50, 95             # threshold, % of the context window
 CTX_FRESH = 10 * 60                                    # act only on a number this recent
 CTX_IDLE = 90                                          # the conversation file unchanged this long (and the turn ended)
 CTX_WAIT = 30 * 60                                     # how long the AI gets to write the hand-over
@@ -1514,7 +1514,7 @@ def _ctx_watch(cfg, now=None):
 
 
 def ctx_line(cfg):
-    """/status: 上下文 62%｜滿 80% 自動交接並開新對話 (None when it does not apply)"""
+    """/status: 上下文 62%｜滿 60% 自動交接並開新對話 (None when it does not apply)"""
     if cfg.get("ai") not in (None, "", "claude"):
         return None
     pid = agent_pid()
@@ -3401,10 +3401,10 @@ def selftest_context():
     (temp files only; Telegram, typing, the window and the agent pid are all swapped for recorders)"""
     import tempfile
     global CTX, CTX_STATE, CFG, WATCHDOG_LOG, FRESH, tg, tell_ai_out, restart_agent, agent_pid, process_info
-    assert ctx_threshold({}) == 80 and ctx_threshold({"context_threshold": 85}) == 85
+    assert ctx_threshold({}) == 60 and ctx_threshold({"context_threshold": 85}) == 85
     assert ctx_threshold({"context_threshold": "90%"}) == 90 and ctx_threshold({"context_threshold": 30}) == 50
-    assert ctx_threshold({"context_threshold": 99}) == 95 and ctx_threshold({"context_threshold": True}) == 80
-    assert ctx_threshold({"context_threshold": "亂寫"}) == 80 and ctx_threshold({"context_threshold": None}) == 80
+    assert ctx_threshold({"context_threshold": 99}) == 95 and ctx_threshold({"context_threshold": True}) == 60
+    assert ctx_threshold({"context_threshold": "亂寫"}) == 60 and ctx_threshold({"context_threshold": None}) == 60
     assert ctx_enabled({}) and ctx_enabled({"ai": "claude"}) and not ctx_enabled({"context_restart": False})
     assert not ctx_enabled({"ai": "codex"}) and not ctx_enabled({"ai": "gemini"})
     j = lambda **d: json.dumps(d)
@@ -3492,7 +3492,7 @@ def selftest_context():
         assert ctx_snapshot(now)["fresh"] is False
         ctx_watch(cfg, now)                                                       # stale number: nothing
         assert not typed and not sent and load_json(CTX_STATE, {}).get("phase") in (None, "watch")
-        save_json(CTX, {"used": 79, "ts": now - 60, "transcript": tr})
+        save_json(CTX, {"used": 59, "ts": now - 60, "transcript": tr})
         ctx_watch(cfg, now)
         assert not typed
         save_json(CTX, {"used": 85.4, "ts": now - 60, "transcript": tr})
