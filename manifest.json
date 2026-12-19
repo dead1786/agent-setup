@@ -1,7 +1,7 @@
 {
-  "version": "f651dd4c4ee45c7845097113cd78ba0a07759499",
+  "version": "c9d8c7c58dc968f9d5c3f26fd4850aded9fe725d",
   "files": {
-    "tgterm.py": "36ccfe3b1bd4a2fda13b5b93e150e9234e824b2938281581485f153fd99ced08",
+    "tgterm.py": "be71822c9aa55fec2586d3be6d4c61173a80dfddaacbf9c0b4d6f83b65f861ca",
     "winsend.py": "0089b099a5196819cb891a6339dc03508f23204743adaff4517979e8295e5fa1",
     "skills/winsend/SKILL.md": "1f52e2fc29145ab7fa1ca4ac1a39eac9910b5b49306cce2716e452ffd7ada891",
     "skills/memory-rag/SKILL.md": "21a521973b965eb624b0a1853e01299aefadbc1a2d793ca3bd3ac8cd6fb0de55",
@@ -18,11 +18,12 @@
     "skills/alarm-system/SKILL.md": "93768832ac6e7934dec7a09b911ba568f8e7bfc7379827c534467169dc7b6cf7",
     "skills/watchdog-alert/SKILL.md": "9e581cee142485368943405746d44d29170c69cf87c93f9785af03d772b4f8e9",
     "rules-sections.md": "da55c045be9b6b38b7c59c2436db097696239d09bd8075554d6d392d8c8e0f8b",
-    "statusline.sh": "0f4ebbeeb58e4b44f71ca48ef3da143565b0bb28b432277be0d2bbf0e71bb66d",
+    "statusline.sh": "6752be8b23865fac204289828905ac0d0ceaad93fa89cb87fed197a6bc54bd21",
     "hooks/subagent-model-required.py": "e84daae1116bb1001d8f989010d0aa683183032c18c6d7c8ed4ee587a4d9091d"
   },
   "known": {
     "tgterm.py": [
+      "be71822c9aa55fec2586d3be6d4c61173a80dfddaacbf9c0b4d6f83b65f861ca",
       "36ccfe3b1bd4a2fda13b5b93e150e9234e824b2938281581485f153fd99ced08",
       "191ef0a91a9464a5f6089e6d49f3c3ec2f783e45f18f2b88245767c068b0bccb",
       "c2121f7431e2f21defd4635d90982fa0d48f5bce516d4eb14a6c1ab28155a19f",
@@ -107,6 +108,7 @@
       "44da2b347ad828eb775de75b66e3097d9bb8e6eb5bed399ea66059ea5bf49bd5"
     ],
     "statusline.sh": [
+      "6752be8b23865fac204289828905ac0d0ceaad93fa89cb87fed197a6bc54bd21",
       "0f4ebbeeb58e4b44f71ca48ef3da143565b0bb28b432277be0d2bbf0e71bb66d",
       "1a05486fb992c72d5c815c407a88dc9c3a5a766f6df4939ca2fbbac6502dfaa0"
     ],
@@ -121,7 +123,7 @@
     "uiautomation"
   ],
   "notes": [
-    "新規矩：幫你寫程式時，測試帳號由 AI 自己在測試環境建、金鑰讓程式自己讀，不用你的真密碼、不碰正式環境",
-    "正式網站的表單它會先填好別的欄位，只留密碼欄給你貼，攢成一次再找你"
+    "新功能：AI 上下文用到 80% 時，會先叫它寫交接、存記憶，等它沒事時自動開新對話，再叫它讀交接接著做（TG 會通知）",
+    "TG 打 /上下文 看狀態；/上下文 85 改門檻；/上下文 關 可以關掉"
   ]
 }
