@@ -15,11 +15,21 @@ dur=$(echo "$input" | jq -r '.cost.total_duration_ms // 0'); dur=$(( ${dur%.*} /
 echo "🤖 ${model} │ 💭 ${bc}${bar}${reset} ${used_int}%"
 echo "📊 ${five_str} │ 7d: $(pct_str "$seven") │ ⏱️ $((dur/60))分$((dur%60))秒"
 # weekly quota for the Telegram /status pace line: tgterm.py reads this file (nothing here is shown, errors are ignored)
-quota="C:/AI/.agent/quota.json"
-if [ -n "$seven" ] && [ -d "C:/AI/.agent" ]; then
+agent_dir="${AGENT_SETUP_AGENT_DIR:-C:/AI/.agent}"
+quota="$agent_dir/quota.json"
+if [ -n "$seven" ] && [ -d "$agent_dir" ]; then
   tmp="$quota.$$.tmp"
   if echo "$input" | jq -c '{seven_day: .rate_limits.seven_day.used_percentage, resets_at: (.rate_limits.seven_day.resets_at // null), ts: now}' > "$tmp" 2>/dev/null; then
     mv -f "$tmp" "$quota" 2>/dev/null
+  fi
+  rm -f "$tmp" 2>/dev/null
+fi
+# context use for the watchdog's hand-over and new conversation (tgterm.py ctx_watch); only when Claude gives a number
+ctx="$agent_dir/context.json"
+if [ -d "$agent_dir" ]; then
+  tmp="$ctx.$$.tmp"
+  if echo "$input" | jq -c 'select((.context_window.used_percentage | type) == "number") | {used: .context_window.used_percentage, ts: now, session: (.session_id // null), transcript: (.transcript_path // null)}' > "$tmp" 2>/dev/null && [ -s "$tmp" ]; then
+    mv -f "$tmp" "$ctx" 2>/dev/null
   fi
   rm -f "$tmp" 2>/dev/null
 fi

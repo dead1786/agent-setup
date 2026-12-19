@@ -828,12 +828,13 @@ COMMANDS = [("status", "AI 狀態"), ("stop", "中斷 AI 正在做的事"), ("re
             ("stream", "回覆逐字顯示 開／關（預設關）"), ("topics", "回在你傳訊息的主題 開／關"),
             ("vault", "密碼庫：存網站帳密給 AI 幫你登入，AI 看不到密碼（/密碼 看用法）"),
             ("quota", "週額度配速：照時間該用多少、之後每天能用多少（Claude）"),
+            ("context", "上下文滿了自動交接、開新對話：看狀態、開／關、改門檻（Claude）"),
             ("help", "指令說明")]
 HIDDEN_COMMANDS = ("rollback",)                         # not in the Telegram menu: /還原 or /update 還原
 ALIASES = {"狀態": "status", "停": "stop", "停止": "stop", "重開": "restart", "新對話": "new",
            "畫面": "screen", "截圖": "screen", "允許": "allow", "放行": "allow", "說明": "help",
            "更新": "update", "還原": "rollback", "串流": "stream", "主題": "topics", "密碼": "vault", "密碼庫": "vault",
-           "額度": "quota", "週額度": "quota"}
+           "額度": "quota", "週額度": "quota", "上下文": "context", "交接": "context"}
 # /vault /密碼 /密碼庫, also with a full-width slash or no space before the sub-command ("/密碼新增 …"): the text may
 # hold a password, so it is matched loosely and handled before anything else (see vault_command)
 VAULT_TEXT = re.compile(r"[/／]\s*(?:vault|密碼)", re.I)
@@ -943,13 +944,15 @@ def command(cfg, name, arg=""):
         pid = agent_pid()
         sent = time.strftime("%m/%d %H:%M", time.localtime(os.path.getmtime(LAST_SENT))) if os.path.exists(LAST_SENT) else "還沒有"
         busy = "（還在處理你上一則訊息）" if _awaiting["since"] else ""
-        extra = [x for x in (remote_control_text(cfg), safe_quota_line(cfg)) if x]
+        extra = [x for x in (remote_control_text(cfg), safe_quota_line(cfg), safe_ctx_line(cfg)) if x]
         send(cfg, "AI 視窗：%s%s\n最後一次回覆：%s\n自動重開：%s\n%s\n%s版本：%s" % (
             "運作中" if pid else "沒有開著（1 分鐘內會自動重開）", busy, sent,
             "暫停中" if os.path.exists(PAUSED) else "開啟", toggles_text(cfg),
             "".join(x + "\n" for x in extra), version_text()))
     elif name == "quota":
         send(cfg, quota_command(cfg, arg))
+    elif name == "context":
+        send(cfg, context_command(cfg, arg))
     elif name in TOGGLES:
         send(cfg, toggle_reply(cfg, name, set_toggle(cfg, name, arg)))
     elif name in ("update", "rollback"):
@@ -991,7 +994,8 @@ def help_text():
             "\n/update 檢查  只看有沒有新版" +
             "\n/stream 開｜關、/topics 開｜關  直接指定（不加就是切換）" +
             "\n/額度 週六 14:00  改週額度的重置時間；/額度 關｜開  週額度提醒" +
-            "\n（也可以打中文：/狀態 /停 /重開 /新對話 /畫面 /允許 /更新 /還原 /串流 /主題 /密碼 /額度）")
+            "\n/上下文 85  改自動交接的門檻；/上下文 關｜開  上下文滿了自動交接、開新對話" +
+            "\n（也可以打中文：/狀態 /停 /重開 /新對話 /畫面 /允許 /更新 /還原 /串流 /主題 /密碼 /額度 /上下文）")
 
 
 def toggles_text(cfg):
@@ -1221,6 +1225,344 @@ def quota_command(cfg, arg=""):
     lines.append("提醒：%s（超前配速 5 個百分點＝注意、10＝危險，各無聲通知一次，同一級 12 小時內不重複）"
                  % ("開" if cfg.get("quota_alert") is not False else "關"))
     lines.append("改重置時間：/額度 週六 14:00　關掉提醒：/額度 關")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------- context full: hand over, then a new conversation
+# Claude Code only. statusline.sh writes CTX each time Claude draws its status line: {"used": % of the context window,
+# "ts": epoch, "session": id, "transcript": the conversation file}. The watchdog (every minute) walks this, kept in
+# CTX_STATE so nothing is done twice:
+#   watch      used >= config "context_threshold" (default 80), the number is recent (CTX_FRESH) and from the AI window
+#              running now, the AI is idle (its conversation file shows the last turn ended, nothing written for
+#              CTX_IDLE) -> a [系統] note asks it to write HANDOFF.md (in its folder) and save memory; Telegram tells
+#              the owner -> reminded
+#   reminded   HANDOFF.md changed after the note and the AI is idle again -> restart_agent(fresh=True) -> restarted.
+#              Nothing within CTX_WAIT -> Telegram tells the owner, no restart; asks again after CTX_RETRY.
+#              The AI window restarted by someone else (/new, /restart) -> back to watch
+#   restarted  the new window has been up CTX_WAKE seconds -> "read the last part of HANDOFF.md and carry on" ->
+#              watch, quiet for CTX_COOLDOWN; not up (or the note not typed) within CTX_LOST -> Telegram tells the owner
+# config "context_restart": false (/上下文 關) turns it off. Every failure is logged; the watchdog goes on.
+CTX = os.path.join(BASE, "context.json")
+CTX_STATE = os.path.join(BASE, "context-state.json")
+CTX_DEFAULT, CTX_MIN, CTX_MAX = 80, 50, 95             # threshold, % of the context window
+CTX_FRESH = 10 * 60                                    # act only on a number this recent
+CTX_IDLE = 90                                          # the conversation file unchanged this long (and the turn ended)
+CTX_WAIT = 30 * 60                                     # how long the AI gets to write the hand-over
+CTX_RETRY = 3 * 3600                                   # after giving up (or a failed restart): ask again this much later
+CTX_WAKE = 45                                          # the new window gets this long to start before the wake note
+CTX_LOST = 5 * 60                                      # the new window still not there (or the note not typed): tell
+CTX_COOLDOWN = 30 * 60                                 # after a restart: nothing again for this long
+CTX_FAIL_WAIT = 10 * 60                                # the note could not be typed: try again this much later
+CTX_FAILS = 3                                          # ...this many times in a row, then tell the owner
+HANDOFF_NAME = "HANDOFF.md"
+_ctx_running = [False]                                 # restart_agent() runs the watchdog again: not this part
+
+
+def _num(v):
+    return not isinstance(v, bool) and isinstance(v, (int, float))
+
+
+def ctx_threshold(cfg):
+    v = cfg.get("context_threshold")
+    try:
+        if isinstance(v, bool):
+            raise ValueError
+        v = int(float(str(v).strip().rstrip("%")))
+    except (TypeError, ValueError):
+        return CTX_DEFAULT
+    return min(max(v, CTX_MIN), CTX_MAX)
+
+
+def ctx_enabled(cfg):
+    return cfg.get("context_restart") is not False and cfg.get("ai") in (None, "", "claude")
+
+
+def handoff_path(cfg):
+    return os.path.join(cfg.get("root") or r"C:\AI", HANDOFF_NAME)
+
+
+def ctx_snapshot(now=None, since=None):
+    """the statusline's number -> {"used", "ts", "fresh", "transcript"}, or None when it is missing, odd, from the
+    future, or older than `since` (the start of the AI window running now: an earlier one is another conversation)"""
+    c = load_json(CTX, None)
+    if not isinstance(c, dict) or not _num(c.get("used")) or not _num(c.get("ts")):
+        return None
+    now = time.time() if now is None else now
+    ts = float(c["ts"])
+    if ts > now + 60 or (since is not None and ts < since):
+        return None
+    tr = c.get("transcript")
+    return {"used": max(0.0, float(c["used"])), "ts": ts, "fresh": now - ts <= CTX_FRESH,
+            "transcript": tr if isinstance(tr, str) and tr.strip() else None}
+
+
+def turn_ended(lines):
+    """Claude Code conversation lines (JSON, oldest first) -> True when the last turn is over (the AI waits for input);
+    False while a tool runs, a reply is on its way, or nothing can be told (unknown format: never act on a guess)"""
+    for line in reversed(lines):
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(d, dict) or d.get("isSidechain"):
+            continue
+        kind = d.get("type")
+        if kind == "system":
+            if d.get("subtype") in ("turn_duration", "stop_hook_summary"):
+                return True
+            continue
+        if kind not in ("user", "assistant"):
+            continue
+        m = d.get("message") if isinstance(d.get("message"), dict) else {}
+        c = m.get("content")
+        parts = [x for x in c if isinstance(x, dict)] if isinstance(c, list) else []
+        if kind == "assistant":
+            if m.get("stop_reason") == "tool_use" or any(x.get("type") == "tool_use" for x in parts):
+                return False
+            if parts and all(x.get("type") in ("thinking", "redacted_thinking") for x in parts):
+                return False                            # more is coming after the thinking
+            return True
+        texts = [c] if isinstance(c, str) else [x.get("text") for x in parts if x.get("type") == "text"]
+        texts = [t.lstrip() for t in texts if isinstance(t, str)]
+        if any(t.startswith(("<command-name>", "<local-command-", "[Request interrupted")) for t in texts):
+            return True                                 # a /command the owner typed, or Esc: no turn running
+        if d.get("isMeta"):
+            continue
+        return False                                    # a message or a tool result: the AI is on it
+    return False
+
+
+def ai_idle(path, now=None, quiet=CTX_IDLE):
+    """the conversation file unchanged for `quiet` seconds and its last turn over"""
+    if not path:
+        return False
+    now = time.time() if now is None else now
+    try:
+        if now - os.path.getmtime(path) < quiet:
+            return False
+        with open(path, "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - 262144))
+            tail = f.read()
+    except OSError:
+        return False
+    return turn_ended(tail.decode("utf-8", "replace").splitlines())
+
+
+def ctx_decide(state, o, now):
+    """-> (new state, action: None | remind | restart | giveup | wake | lost). `o`: enabled, threshold, used (a fresh
+    number from the window running now, else None), alive, host (that window's start time), idle, handoff (mtime)"""
+    st = dict(state) if isinstance(state, dict) else {}
+
+    def t(k):
+        v = st.get(k)
+        return float(v) if _num(v) else 0.0
+    phase = st.get("phase") or "watch"
+    if phase == "reminded":
+        if not o["enabled"]:
+            return {"phase": "watch"}, None
+        if t("host") and o["host"] and abs(o["host"] - t("host")) > 1:
+            return {"phase": "watch", "until": now + CTX_COOLDOWN}, None     # restarted by someone else meanwhile
+        if o["handoff"] and o["handoff"] > t("reminded_at") and o["alive"] and o["idle"]:
+            return st, "restart"
+        if now - t("reminded_at") >= CTX_WAIT:
+            return {"phase": "watch", "until": now + CTX_RETRY, "used": st.get("used")}, "giveup"
+        return st, None
+    if phase in ("restarting", "restarted"):            # "restarting": the watchdog stopped in the middle of it
+        if now - t("restarted_at") >= CTX_LOST:         # not up, or the note never got in: stop trying, tell
+            return {"phase": "watch", "until": t("restarted_at") + CTX_COOLDOWN}, "lost"
+        if o["alive"] and now - t("restarted_at") >= CTX_WAKE:
+            return dict(st, phase="restarted"), "wake"
+        return st, None
+    st = {k: st[k] for k in ("until", "fails") if k in st}
+    st["phase"] = "watch"
+    if (not o["enabled"] or now < t("until") or o["used"] is None or o["used"] < o["threshold"]
+            or not (o["alive"] and o["idle"])):
+        return st, None
+    return {"phase": "reminded", "reminded_at": now, "used": o["used"], "host": o["host"],
+            "fails": st.get("fails", 0)}, "remind"
+
+
+def ctx_notify(cfg, text, quiet=True):
+    if not (cfg.get("token") and cfg.get("owner_id")):
+        return False
+    try:
+        tg(cfg, "sendMessage", _timeout=30, chat_id=cfg["owner_id"], text=text,
+           **({"disable_notification": "true"} if quiet else {}))
+        return True
+    except Exception as e:
+        log("context note not sent: %r" % e, WATCHDOG_LOG)
+        return False
+
+
+def remind_handoff_text(cfg, used):
+    return ("你的上下文已用 %.0f%%（門檻 %d%%），系統等一下會幫你開新對話。請照順序做交接，不要開始新的工作："
+            "① 主人正在等你回的事先回完；② 背景還在跑的子代理或指令，等它們跑完、結果處理好；③ 該記住的存進記憶；"
+            "④ 最後才把進行中、還沒做完的事寫進 %s 的最後一段（開頭寫日期時間，寫清楚在做什麼、做到哪、下一步、要注意什麼；"
+            "檔案沒有就建立，舊內容保留）。這個檔一寫好、你停下來，系統就會開新對話，所以它要是最後一步；"
+            "寫完最後一行回覆 [交接完成] 然後停下來。新的你會讀那一段接著做。" % (used, ctx_threshold(cfg), handoff_path(cfg)))
+
+
+def wake_text(cfg):
+    return ("剛才上下文快滿，系統已幫你開了新對話。請先讀 %s 的最後一段，把沒做完的事接著做；沒有要接的事就待命。"
+            % handoff_path(cfg))
+
+
+def ctx_tell(text):
+    """typed (also when only the Enter after it failed: typing it again would send it twice)"""
+    out = tell_ai_out(text)
+    return out.startswith("ok") or "keys were already typed" in out
+
+
+def ctx_watch(cfg, now=None):
+    """the watchdog, every minute (see the comment above CTX)"""
+    if _ctx_running[0]:
+        return
+    _ctx_running[0] = True
+    try:
+        # one at a time across processes too (the bridge's /restart runs the watchdog as well); busy elsewhere: skip
+        with named_lock("Local\\agent-context", wait=0) as lock:
+            if lock.owned:
+                _ctx_watch(cfg, now)
+    finally:
+        _ctx_running[0] = False
+
+
+def _ctx_watch(cfg, now=None):
+    now = time.time() if now is None else now
+    before = load_json(CTX_STATE, None)
+    before = before if isinstance(before, dict) else {}
+    enabled = ctx_enabled(cfg)
+    if not enabled and (before.get("phase") or "watch") == "watch":
+        return
+    pid = agent_pid()
+    info = process_info(pid) if pid else None
+    host = info[1] if info else None
+    snap = ctx_snapshot(now, since=host) if host else None
+    used = snap["used"] if snap and snap["fresh"] else None
+    threshold = ctx_threshold(cfg)
+    phase = before.get("phase") or "watch"
+    idle = bool(snap) and (phase != "watch" or (used is not None and used >= threshold)) and ai_idle(snap["transcript"], now)
+    try:
+        handoff = os.path.getmtime(handoff_path(cfg))
+    except OSError:
+        handoff = None
+    obs = {"enabled": enabled, "threshold": threshold, "used": used, "alive": bool(pid), "host": host, "idle": idle,
+           "handoff": handoff}
+    st, action = ctx_decide(before, obs, now)
+    name = cfg.get("agent_name") or "AI"
+    if action == "remind":
+        if ctx_tell(remind_handoff_text(cfg, used)):
+            st["fails"] = 0
+            log("context %.0f%%: asked the AI to write the hand-over" % used, WATCHDOG_LOG)
+            ctx_notify(cfg, "🧠 %s 的上下文用了 %.0f%%（門檻 %d%%）：已請它寫交接，寫好停下來後會自動開新對話接著做。\n"
+                            "不要這樣：/上下文 關" % (name, used, threshold))
+        else:
+            fails = int(st.get("fails") or 0) + 1
+            st = {"phase": "watch", "until": now + (CTX_RETRY if fails >= CTX_FAILS else CTX_FAIL_WAIT),
+                  "fails": 0 if fails >= CTX_FAILS else fails}
+            log("context: the hand-over note could not be typed (%d)" % fails, WATCHDOG_LOG)
+            if fails >= CTX_FAILS:
+                ctx_notify(cfg, "⚠️ %s 的上下文用了 %.0f%%，但交接提醒一直送不進 AI 視窗，這次不自動重開。"
+                                "可以自己叫它寫交接後打 /新對話。" % (name, used), quiet=False)
+    elif action == "restart" and not (agent_pid() == pid and ai_idle(snap["transcript"], now)):
+        st, action = before, None                       # it got busy (or the window changed) just now: next minute
+    elif action == "restart":
+        save_json(CTX_STATE, {"phase": "restarting", "restarted_at": now})   # a crash from here on still ends in "wake"
+        err = None
+        try:
+            restart_agent(cfg, fresh=True)
+        except Exception as e:                          # what counts is whether the old window went away
+            err = repr(e)
+            log("context: restart: " + traceback.format_exc(), WATCHDOG_LOG)
+        if pid and agent_pid() == pid:
+            err = "舊的 AI 視窗沒有關掉" + ("：%s" % err if err else "")
+        else:
+            err = None                                  # gone: this watchdog run or the next one opens the new window
+        if err:
+            try:
+                os.remove(FRESH)                        # no new conversation the next time it starts by itself
+            except OSError:
+                pass
+            st = {"phase": "watch", "until": now + CTX_RETRY}
+            log("context: restart failed: %s" % err, WATCHDOG_LOG)
+            ctx_notify(cfg, "⚠️ 交接寫好了，但自動重開沒成功（%s），%s 還在原本的對話。可以打 /新對話 手動重開。"
+                            % (err, name), quiet=False)
+        else:
+            st = {"phase": "restarted", "restarted_at": now}
+            log("context: hand-over written, AI restarted with a new conversation", WATCHDOG_LOG)
+    elif action == "wake":
+        if ctx_tell(wake_text(cfg)):
+            st = {"phase": "watch", "until": float(st.get("restarted_at") or now) + CTX_COOLDOWN}
+            log("context: wake note typed", WATCHDOG_LOG)
+            ctx_notify(cfg, "🔄 %s 已開新對話，正在讀交接接著做。" % name)
+        else:
+            log("context: the wake note could not be typed yet", WATCHDOG_LOG)
+    elif action == "giveup":
+        log("context: no hand-over within %d minutes; no restart" % (CTX_WAIT // 60), WATCHDOG_LOG)
+        ctx_notify(cfg, "⚠️ %s 的上下文 %s，提醒寫交接 %d 分鐘了還沒寫好（或一直在忙），這次不自動重開。\n"
+                        "要現在換新對話：叫它先寫交接，再打 /新對話。%d 小時後會再提醒一次。"
+                        % (name, "%.0f%%" % st["used"] if _num(st.get("used")) else "偏高", CTX_WAIT // 60,
+                           CTX_RETRY // 3600), quiet=False)
+        st.pop("used", None)
+    elif action == "lost":
+        log("context: the new AI window is not up, or the wake note could not be typed", WATCHDOG_LOG)
+        ctx_notify(cfg, "⚠️ %s 重開成新對話後，%d 分鐘內沒能叫它讀交接（視窗沒起來或打不進字）。"
+                        "請看一下 AI 視窗，或打 /狀態。" % (name, CTX_LOST // 60), quiet=False)
+    if st != before:
+        save_json(CTX_STATE, st)
+
+
+def ctx_line(cfg):
+    """/status: 上下文 62%｜滿 80% 自動交接並開新對話 (None when it does not apply)"""
+    if cfg.get("ai") not in (None, "", "claude"):
+        return None
+    pid = agent_pid()
+    info = process_info(pid) if pid else None
+    snap = ctx_snapshot(since=info[1]) if info else None
+    now = "上下文 %.0f%%" % snap["used"] if snap else "上下文 —"
+    if not ctx_enabled(cfg):
+        return now + "｜自動交接重開：關"
+    return now + "｜滿 %d%% 自動交接並開新對話" % ctx_threshold(cfg)
+
+
+def safe_ctx_line(cfg):
+    try:
+        return ctx_line(cfg)
+    except Exception as e:
+        log("context line: %r" % e)
+        return None
+
+
+def context_command(cfg, arg=""):
+    """/context (/上下文): what it does now; /上下文 85 sets the threshold; /上下文 關｜開"""
+    arg = (arg or "").strip()
+    low = arg.lower()
+    if low in ON_WORDS or low in OFF_WORDS:
+        disk = load_cfg()
+        disk["context_restart"] = cfg["context_restart"] = low in ON_WORDS
+        save_json(CFG, disk)
+        return ("上下文自動交接：已開啟（用到 %d%% 會請 AI 寫交接，寫好後自動開新對話接著做）。" % ctx_threshold(cfg)
+                if disk["context_restart"] else "上下文自動交接：已關閉（滿了也不會自動重開）。要再開：/上下文 開")
+    if arg:
+        m = re.fullmatch(r"(\d{1,3})\s*[%％]?", arg)
+        if not m or not CTX_MIN <= int(m.group(1)) <= CTX_MAX:
+            return "門檻請給 %d～%d 的數字，例：/上下文 85" % (CTX_MIN, CTX_MAX)
+        disk = load_cfg()
+        disk["context_threshold"] = cfg["context_threshold"] = int(m.group(1))
+        save_json(CFG, disk)
+        return "上下文自動交接的門檻改成 %d%%。" % cfg["context_threshold"]
+    lines = [safe_ctx_line(cfg) or "上下文自動交接只有 Claude 有（Codex／Antigravity 沒有）。"]
+    st = load_json(CTX_STATE, {})
+    st = st if isinstance(st, dict) else {}
+    if st.get("phase") == "reminded" and _num(st.get("reminded_at")):
+        lines.append("目前：%s 已請 AI 寫交接，寫好停下來後會自動開新對話。"
+                     % time.strftime("%H:%M", time.localtime(st["reminded_at"])))
+    elif st.get("phase") in ("restarting", "restarted"):
+        lines.append("目前：剛開新對話，等一下會叫它讀交接。")
+    lines.append("做法：上下文用到門檻、AI 沒在忙時，先請它把進行中的事寫進 %s、存記憶；寫好停下來後自動開新對話，"
+                 "再叫新的它讀交接接著做。%d 分鐘內沒寫好就只通知你、不重開。" % (handoff_path(cfg), CTX_WAIT // 60))
+    lines.append("改門檻：/上下文 85　關掉：/上下文 關")
     return "\n".join(lines)
 
 
@@ -1737,6 +2079,10 @@ def watchdog():
         quota_watch(cfg)
     except Exception:                                   # a quota note is never worth stopping the watchdog for
         log("quota: " + traceback.format_exc(), WATCHDOG_LOG)
+    try:
+        ctx_watch(cfg)
+    except Exception:                                   # nor is the context hand-over
+        log("context: " + traceback.format_exc(), WATCHDOG_LOG)
     if not agent_pid():
         lock = os.path.join(BASE, "watchdog.lock")
         if not (os.path.exists(lock) and time.time() - os.path.getmtime(lock) < 90):
@@ -2445,15 +2791,20 @@ def restart_background(cfg):
     return "\n".join(notes)
 
 
-def tell_ai(text):
-    """type a [系統] note into the AI window from another process (attaching to its console would cut ours off)"""
+def tell_ai_out(text):
+    """type a [系統] note into the AI window from another process (attaching to its console would cut ours off)
+    -> the typing helper's answer: "ok …", or "FAIL …" (with "keys were already typed" when the text got in anyway)"""
     try:
         p = subprocess.run([python_exe(), os.path.join(BASE, "tgterm.py"), "_inject", "", "[系統] " + text],
                            creationflags=DETACHED_PROCESS, capture_output=True, text=True, encoding="utf-8",
                            errors="replace", timeout=120, env=dict(os.environ, PYTHONUTF8="1"))
-        return (p.stdout or "").startswith("ok")
-    except (OSError, subprocess.SubprocessError):
-        return False
+        return p.stdout or ""
+    except (OSError, subprocess.SubprocessError) as e:
+        return "FAIL %r" % e
+
+
+def tell_ai(text):
+    return tell_ai_out(text).startswith("ok")
 
 
 def write_kept_diff(frm, m, kept):
@@ -2946,6 +3297,7 @@ def selftest():
     selftest_kept_update()
     selftest_telegram()
     selftest_quota()
+    selftest_context()
     selftest_remote_control()
     print("selftest ok")
 
@@ -3042,6 +3394,220 @@ def selftest_quota():
         shutil.rmtree(d)
         QUOTA, QUOTA_STATE, CFG, WATCHDOG_LOG, tg = saved
     assert ALIASES["額度"] == "quota" and "/額度" in help_text()
+
+
+def selftest_context():
+    """context hand-over: threshold, stale or foreign numbers, the idle check, the state machine and one full run
+    (temp files only; Telegram, typing, the window and the agent pid are all swapped for recorders)"""
+    import tempfile
+    global CTX, CTX_STATE, CFG, WATCHDOG_LOG, FRESH, tg, tell_ai_out, restart_agent, agent_pid, process_info
+    assert ctx_threshold({}) == 80 and ctx_threshold({"context_threshold": 85}) == 85
+    assert ctx_threshold({"context_threshold": "90%"}) == 90 and ctx_threshold({"context_threshold": 30}) == 50
+    assert ctx_threshold({"context_threshold": 99}) == 95 and ctx_threshold({"context_threshold": True}) == 80
+    assert ctx_threshold({"context_threshold": "亂寫"}) == 80 and ctx_threshold({"context_threshold": None}) == 80
+    assert ctx_enabled({}) and ctx_enabled({"ai": "claude"}) and not ctx_enabled({"context_restart": False})
+    assert not ctx_enabled({"ai": "codex"}) and not ctx_enabled({"ai": "gemini"})
+    j = lambda **d: json.dumps(d)
+    asst = lambda stop, *kinds: j(type="assistant", message={"stop_reason": stop, "content": [{"type": k} for k in kinds]})
+    user_text = j(type="user", message={"role": "user", "content": "幫我查一下"})
+    tool_result = j(type="user", message={"content": [{"type": "tool_result", "content": "ok"}]})
+    assert turn_ended([user_text, asst("end_turn", "text")])
+    assert turn_ended([asst("end_turn", "text"), j(type="system", subtype="stop_hook_summary"),
+                       j(type="system", subtype="turn_duration"), j(type="last-prompt"), "{broken", ""])
+    assert turn_ended([asst(None, "text"), j(type="file-history-snapshot"), j(type="attachment")])
+    assert not turn_ended([user_text, asst("tool_use", "tool_use")])                # a tool is running
+    assert not turn_ended([asst(None, "text", "tool_use")]) and not turn_ended([asst(None, "thinking")])
+    assert not turn_ended([asst("end_turn", "text"), tool_result]) and not turn_ended([asst("end_turn", "text"), user_text])
+    assert turn_ended([user_text, j(type="user", message={"content": [{"type": "text", "text": "[Request interrupted by user]"}]})])
+    assert turn_ended([asst("end_turn", "text"), j(type="user", message={"content": "<command-name>/status</command-name>"})])
+    assert turn_ended([asst("end_turn", "text"), j(type="user", isMeta=True, message={"content": "Caveat"})])
+    assert not turn_ended([user_text, j(type="assistant", isSidechain=True, message={"content": [{"type": "text"}]})])
+    assert not turn_ended([]) and not turn_ended(["not json", "[1]", j(type="mode")])  # nothing to tell: not idle
+    now = 1_800_000_000.0
+    base = {"enabled": True, "threshold": 80, "used": 85.0, "alive": True, "host": now - 7200, "idle": True,
+            "handoff": None}
+    o = lambda **k: dict(base, **k)
+    assert ctx_decide(None, o(used=79.9), now) == ({"phase": "watch"}, None)        # below the line
+    assert ctx_decide({}, o(used=None), now)[1] is None                              # stale / foreign / no number
+    assert ctx_decide({}, o(idle=False), now)[1] is None and ctx_decide({}, o(alive=False), now)[1] is None
+    assert ctx_decide({}, o(enabled=False), now)[1] is None
+    assert ctx_decide({"phase": "watch", "until": now + 60}, o(), now) == ({"phase": "watch", "until": now + 60}, None)
+    st, act = ctx_decide({"phase": "watch", "until": now - 1, "fails": 1}, o(used=80.0), now)
+    assert act == "remind" and st == {"phase": "reminded", "reminded_at": now, "used": 80.0, "host": now - 7200,
+                                      "fails": 1}, st
+    r = dict(st)
+    assert ctx_decide(r, o(handoff=now - 5), now + 60) == (r, None)                 # HANDOFF.md from before the note
+    assert ctx_decide(r, o(handoff=now + 30, idle=False), now + 60) == (r, None)    # written, still busy: wait
+    assert ctx_decide(r, o(handoff=now + 30, alive=False), now + 60) == (r, None)
+    assert ctx_decide(r, o(handoff=now + 30), now + 120) == (r, "restart")
+    assert ctx_decide(r, o(handoff=now + 30, host=now - 10), now + 120) == ({"phase": "watch", "until": now + 120 + CTX_COOLDOWN}, None)
+    assert ctx_decide(r, o(enabled=False, handoff=now + 30), now + 120) == ({"phase": "watch"}, None)
+    st, act = ctx_decide(r, o(), now + CTX_WAIT)
+    assert act == "giveup" and st == {"phase": "watch", "until": now + CTX_WAIT + CTX_RETRY, "used": 80.0}, st
+    assert ctx_decide(r, o(), now + CTX_WAIT - 1) == (r, None)
+    rs = {"phase": "restarted", "restarted_at": now}
+    assert ctx_decide(rs, o(), now + CTX_WAKE - 1) == (rs, None)
+    assert ctx_decide(rs, o(), now + CTX_WAKE) == (rs, "wake")
+    assert ctx_decide(dict(rs, phase="restarting"), o(), now + CTX_WAKE)[1] == "wake"
+    assert ctx_decide(rs, o(alive=False), now + 120) == (rs, None)
+    assert ctx_decide(rs, o(alive=False), now + CTX_LOST) == ({"phase": "watch", "until": now + CTX_COOLDOWN}, "lost")
+    assert ctx_decide(rs, o(), now + CTX_LOST)[1] == "lost"                       # up, but the note never got in
+    assert ctx_decide({"phase": "watch", "until": now + CTX_COOLDOWN}, o(), now + 600)[1] is None   # cooling down
+    assert ctx_decide({"phase": "odd", "until": "x"}, o(), now)[1] == "remind"     # a broken state file starts over
+    saved = (CTX, CTX_STATE, CFG, WATCHDOG_LOG, FRESH, tg, tell_ai_out, restart_agent, agent_pid, process_info)
+    d = tempfile.mkdtemp()
+    CTX, CTX_STATE, CFG, WATCHDOG_LOG, FRESH = (os.path.join(d, n) for n in
+                                                ("context.json", "cs.json", "config.json", "w.log", "fresh-start"))
+    sent, typed, restarts, pid = [], [], [], [100]
+    tg = lambda cfg, method, _timeout=70, **params: sent.append(params) or {"ok": True}
+    typing_ok = ["ok console pid 100"]
+    tell_ai_out = lambda text: typed.append(text) or typing_ok[0]
+    agent_pid = lambda: pid[0]
+    process_info = lambda p: ("powershell.exe", now - 7200 if p == 100 else now + 100) if p else None
+
+    def fake_restart(cfg, fresh=False):
+        restarts.append(fresh)
+        open(FRESH, "w").close()
+        ctx_watch(cfg, now)                             # the watchdog runs again inside: must do nothing here
+        pid[0] = 200
+    restart_agent = fake_restart
+    try:
+        cfg = {"token": "x", "owner_id": 1, "ai": "claude", "agent_name": "小星", "root": d}
+        tr = os.path.join(d, "conv.jsonl")
+        with open(tr, "w", encoding="utf-8") as f:
+            f.write("\n".join([user_text, asst("end_turn", "text"), j(type="system", subtype="turn_duration")]) + "\n")
+        os.utime(tr, (now - 300, now - 300))
+        assert ai_idle(tr, now) and not ai_idle(tr, now - 250) and not ai_idle(os.path.join(d, "none"), now)
+        assert not ai_idle(None, now)
+        assert ctx_snapshot(now) is None                                          # no file
+        for bad in ("[]", '{"used": "85", "ts": 1}', '{"used": true, "ts": 1}', "not json"):
+            with open(CTX, "w", encoding="utf-8") as f:
+                f.write(bad)
+            assert ctx_snapshot(now) is None, bad
+        save_json(CTX, {"used": 85, "ts": now + 3600, "transcript": tr})
+        assert ctx_snapshot(now) is None                                          # from the future
+        save_json(CTX, {"used": 85, "ts": now - 8000, "transcript": tr})
+        assert ctx_snapshot(now, since=now - 7200) is None                        # from an earlier AI window
+        save_json(CTX, {"used": 85, "ts": now - CTX_FRESH - 1, "transcript": tr})
+        assert ctx_snapshot(now)["fresh"] is False
+        ctx_watch(cfg, now)                                                       # stale number: nothing
+        assert not typed and not sent and load_json(CTX_STATE, {}).get("phase") in (None, "watch")
+        save_json(CTX, {"used": 79, "ts": now - 60, "transcript": tr})
+        ctx_watch(cfg, now)
+        assert not typed
+        save_json(CTX, {"used": 85.4, "ts": now - 60, "transcript": tr})
+        ctx_watch(dict(cfg, context_restart=False), now)                         # turned off
+        ctx_watch(dict(cfg, ai="codex"), now)
+        assert not typed and not sent
+        held, done = threading.Event(), threading.Event()
+
+        def hold():
+            with named_lock(r"Local\agent-context", wait=0):
+                held.set()
+                done.wait(10)
+        th = threading.Thread(target=hold)
+        th.start()
+        held.wait(10)
+        ctx_watch(cfg, now)                                                       # running in another process: skip
+        done.set()
+        th.join()
+        assert not typed and not sent
+        ctx_watch(cfg, now)                                                       # stage 1: the note, Telegram
+        assert len(typed) == 1 and "85%" in typed[0] and os.path.join(d, HANDOFF_NAME) in typed[0], typed
+        assert "[交接完成]" in typed[0] and len(sent) == 1 and "85%" in sent[0]["text"] and "/上下文 關" in sent[0]["text"]
+        st = load_json(CTX_STATE, {})
+        assert st["phase"] == "reminded" and st["reminded_at"] == now and st["host"] == now - 7200, st
+        ctx_watch(cfg, now + 60)                                                  # no hand-over yet: nothing again
+        assert len(typed) == 1 and len(sent) == 1 and not restarts
+        hp = os.path.join(d, HANDOFF_NAME)
+        with open(hp, "w", encoding="utf-8") as f:
+            f.write("## 交接\n")
+        os.utime(hp, (now + 100, now + 100))
+        os.utime(tr, (now + 150, now + 150))
+        ctx_watch(cfg, now + 200)                                                 # written, the AI not quiet yet
+        assert not restarts
+        ctx_watch(cfg, now + 300)                                                 # stage 2: a new conversation
+        assert restarts == [True] and os.path.exists(FRESH), restarts
+        st = load_json(CTX_STATE, {})
+        assert st == {"phase": "restarted", "restarted_at": now + 300}, st
+        assert len(typed) == 1 and len(sent) == 1
+        ctx_watch(cfg, now + 300 + CTX_WAKE)                                      # the wake note, Telegram
+        assert len(typed) == 2 and "最後一段" in typed[1] and hp in typed[1] and "新對話" in sent[-1]["text"], typed
+        st = load_json(CTX_STATE, {})
+        assert st == {"phase": "watch", "until": now + 300 + CTX_COOLDOWN}, st
+        save_json(CTX, {"used": 90, "ts": now + 400, "transcript": tr})          # a new number from the new window
+        ctx_watch(cfg, now + 600)                                                 # cooling down
+        assert len(typed) == 2 and len(restarts) == 1
+        # the note cannot be typed: retry in 10 minutes; the third time, tell the owner and wait longer
+        typing_ok[0] = "FAIL RuntimeError('agent terminal is not running')"
+        save_json(CTX_STATE, {"phase": "watch"})
+        for i in range(CTX_FAILS):
+            t = now + 1000 + i * CTX_FAIL_WAIT
+            save_json(CTX, {"used": 90, "ts": t - 60, "transcript": tr})
+            ctx_watch(cfg, t)
+            assert len(typed) == 3 + i and (i == CTX_FAILS - 1 or load_json(CTX_STATE, {})["fails"] == i + 1)
+        st = load_json(CTX_STATE, {})
+        assert st == {"phase": "watch", "until": now + 1000 + (CTX_FAILS - 1) * CTX_FAIL_WAIT + CTX_RETRY, "fails": 0}, st
+        assert "送不進" in sent[-1]["text"] and "disable_notification" not in sent[-1], sent[-1]
+        typing_ok[0] = "ok console pid 100"
+        # typed but the Enter after it failed: counts as sent, never typed twice
+        typing_ok[0] = "FAIL AlreadyTyped('Enter failed after the text was typed: x (keys were already typed)')"
+        save_json(CTX_STATE, {"phase": "restarted", "restarted_at": now + 5000})
+        n = len(typed)
+        ctx_watch(cfg, now + 5000 + CTX_WAKE)
+        assert len(typed) == n + 1 and load_json(CTX_STATE, {})["phase"] == "watch"
+        typing_ok[0] = "FAIL OSError('AttachConsole(100) failed: 5')"               # not typed: again next minute,
+        save_json(CTX_STATE, {"phase": "restarted", "restarted_at": now + 5000})   # until CTX_LOST, then told
+        for k in range(CTX_WAKE, CTX_LOST, 60):
+            ctx_watch(cfg, now + 5000 + k)
+        assert load_json(CTX_STATE, {})["phase"] == "restarted" and len(typed) == n + 1 + len(range(CTX_WAKE, CTX_LOST, 60))
+        ctx_watch(cfg, now + 5000 + CTX_LOST)
+        assert load_json(CTX_STATE, {})["phase"] == "watch" and "沒能叫它讀交接" in sent[-1]["text"]
+        typing_ok[0] = "ok console pid 100"
+        # nobody writes the hand-over: tell the owner, no restart
+        save_json(CTX_STATE, {"phase": "reminded", "reminded_at": now, "used": 90, "host": now + 100})
+        os.remove(hp)
+        ctx_watch(cfg, now + CTX_WAIT)
+        assert len(restarts) == 1 and "不自動重開" in sent[-1]["text"] and "90%" in sent[-1]["text"]
+        assert load_json(CTX_STATE, {}) == {"phase": "watch", "until": now + CTX_WAIT + CTX_RETRY}
+        # the old window does not go away: no new conversation later either, the owner is told
+        restart_agent = lambda cfg, fresh=False: open(FRESH, "w").close()
+        save_json(CTX, {"used": 90, "ts": now + 200, "transcript": tr})
+        save_json(CTX_STATE, {"phase": "reminded", "reminded_at": now, "used": 90, "host": now + 100})
+        with open(hp, "w", encoding="utf-8") as f:
+            f.write("## 交接\n")
+        os.utime(hp, (now + 100, now + 100))
+        n = len(sent)
+        ctx_watch(cfg, now + 300)
+        assert not os.path.exists(FRESH) and len(sent) == n + 1 and "沒成功" in sent[-1]["text"]
+        assert load_json(CTX_STATE, {}) == {"phase": "watch", "until": now + 300 + CTX_RETRY}
+        # a restart that throws after the window closed still counts; Telegram offline breaks nothing
+        def boom(cfg, fresh=False):
+            pid[0] = None
+            raise OSError("watchdog failed")
+        restart_agent = boom
+        tg = lambda *a, **k: (_ for _ in ()).throw(OSError("offline"))
+        save_json(CTX_STATE, {"phase": "reminded", "reminded_at": now, "used": 90, "host": now + 100})
+        ctx_watch(cfg, now + 300)
+        assert load_json(CTX_STATE, {}) == {"phase": "restarted", "restarted_at": now + 300}
+        ctx_watch(cfg, now + 300 + CTX_LOST)                                      # never came back: told (offline: logged)
+        assert load_json(CTX_STATE, {})["phase"] == "watch" and "not sent" in load_text(WATCHDOG_LOG)
+        # /上下文: settings land in config.json
+        save_json(CFG, {"token": "x", "owner_id": 1, "ai": "claude"})
+        c = load_cfg()
+        assert "85%" in context_command(c, "85") and load_cfg()["context_threshold"] == 85
+        assert "50～95" in context_command(c, "100") and "50～95" in context_command(c, "很多")
+        assert load_cfg()["context_threshold"] == 85 and "90%" in context_command(c, "90％")
+        assert "已關閉" in context_command(c, "關") and load_cfg()["context_restart"] is False
+        assert "自動交接重開：關" in ctx_line(c) and "已開啟" in context_command(c, "開") and load_cfg()["context_restart"]
+        pid[0], process_info = 200, lambda p: ("powershell.exe", 0.0)      # /status runs on the real clock
+        save_json(CTX, {"used": 61.6, "ts": time.time() - 10, "transcript": tr})
+        assert "滿 90% 自動交接並開新對話" in context_command(c) and ctx_line(c).startswith("上下文 62%")
+        assert ctx_line({"ai": "codex"}) is None
+    finally:
+        shutil.rmtree(d)
+        CTX, CTX_STATE, CFG, WATCHDOG_LOG, FRESH, tg, tell_ai_out, restart_agent, agent_pid, process_info = saved
+    assert ALIASES["上下文"] == "context" and "/上下文" in help_text() and not _ctx_running[0]
 
 
 def selftest_remote_control():
