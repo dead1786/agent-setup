@@ -1,7 +1,7 @@
 {
-  "version": "c9d8c7c58dc968f9d5c3f26fd4850aded9fe725d",
+  "version": "b30591e2caf5d8ea208eecc4f3f0d144bd2b7b0f",
   "files": {
-    "tgterm.py": "be71822c9aa55fec2586d3be6d4c61173a80dfddaacbf9c0b4d6f83b65f861ca",
+    "tgterm.py": "49b75ce2bb9a64a32b353cf7d373ae69fa53a837639141f7ed5aa3b27a227311",
     "winsend.py": "0089b099a5196819cb891a6339dc03508f23204743adaff4517979e8295e5fa1",
     "skills/winsend/SKILL.md": "1f52e2fc29145ab7fa1ca4ac1a39eac9910b5b49306cce2716e452ffd7ada891",
     "skills/memory-rag/SKILL.md": "21a521973b965eb624b0a1853e01299aefadbc1a2d793ca3bd3ac8cd6fb0de55",
@@ -23,6 +23,7 @@
   },
   "known": {
     "tgterm.py": [
+      "49b75ce2bb9a64a32b353cf7d373ae69fa53a837639141f7ed5aa3b27a227311",
       "be71822c9aa55fec2586d3be6d4c61173a80dfddaacbf9c0b4d6f83b65f861ca",
       "36ccfe3b1bd4a2fda13b5b93e150e9234e824b2938281581485f153fd99ced08",
       "191ef0a91a9464a5f6089e6d49f3c3ec2f783e45f18f2b88245767c068b0bccb",
@@ -123,7 +124,6 @@
     "uiautomation"
   ],
   "notes": [
-    "新功能：AI 上下文用到 80% 時，會先叫它寫交接、存記憶，等它沒事時自動開新對話，再叫它讀交接接著做（TG 會通知）",
-    "TG 打 /上下文 看狀態；/上下文 85 改門檻；/上下文 關 可以關掉"
+    "上下文自動交接的預設門檻從 80% 改成 60%（自己用 /上下文 設過門檻的不受影響）"
   ]
 }
