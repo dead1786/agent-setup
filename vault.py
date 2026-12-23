@@ -15,7 +15,7 @@
 # Limits: the AI runs on this PC as the same Windows user. This keeps passwords out of the chat, the logs and the AI's
 # context and needs a tap per use; it cannot stop a determined program on this PC from decrypting the store.
 # guard.py blocks the AI from touching the vault folder and allows only `vault.py fill …` / `vault.py list`.
-import ctypes, datetime, json, os, re, sys, time, uuid
+import ipaddress, ctypes, datetime, json, os, re, sys, time, uuid
 from ctypes import wintypes
 from urllib.parse import urlsplit
 
@@ -144,6 +144,22 @@ def site_of(s):
         return ""
     host = host.rstrip(".")
     return host[4:] if host.startswith("www.") else host
+
+
+def page_host(url):
+    """the host of a page that may be given a password: https, or a device on this computer / the home network; else \"\""""
+    try:
+        scheme = urlsplit(url or "").scheme.lower()
+    except ValueError:
+        return ""
+    host = site_of(url)
+    if scheme == "https":
+        return host
+    try:
+        near = host == "localhost" or not ipaddress.ip_address(host).is_global
+    except ValueError:
+        near = False
+    return host if scheme == "http" and near else ""
 
 
 def host_matches(host, sites):
@@ -401,13 +417,55 @@ class ChromeUI:
         return [w for w in self.auto.GetRootControl().GetChildren()
                 if w.ClassName == "Chrome_WidgetWin_1" and _exe_of(w.ProcessId) == "chrome.exe"]   # Electron apps share the class
 
-    def host(self, w):
-        """the active tab's host, from the address bar (its value has no scheme; its name is localized)"""
+    def bar(self, w):
+        """the host written in the address bar. Only for finding the tab: text typed there and never sent looks the same
+        (checked 12-23), so it says nothing about the page below it - host() does"""
         ed = w.EditControl(searchDepth=10)
         if not ed.Exists(1, 0.2):
             return ""
         vp = ed.GetPattern(self.auto.PatternId.ValuePattern)
         return site_of(vp.Value) if vp else ""
+
+    def address(self, doc):
+        """a web page's real address, kept by Chrome on the page itself (with its scheme)"""
+        vp = doc.GetPattern(self.auto.PatternId.ValuePattern)
+        return (vp.Value or "") if vp else ""
+
+    def page(self, w, tries=4):
+        """(web page, its address) of the active tab; (None, "") when there is none or more than one it could be.
+        Chrome builds a page's accessibility tree on the first question, so ask again for a few seconds"""
+        for n in range(tries):
+            title, docs = (w.Name or "").rsplit(" - ", 1)[0], []
+
+            def walk(c, d=0):
+                if d > 30:
+                    return
+                if c.ControlTypeName == "DocumentControl":  # a page inside this page is not the tab's own
+                    docs.append((c, self.address(c)))
+                    return
+                for ch in c.GetChildren():
+                    walk(ch, d + 1)
+            web = lambda: [x for x in docs if x[1].lower().startswith(("http://", "https://", "file:"))]   # not chrome://, extensions
+            hwnd, pick = None, []
+            try:
+                walk(w)
+                while not web():                        # seen 11-05: some windows show the page only under this child window
+                    hwnd = _u32.FindWindowExW(w.NativeWindowHandle, hwnd, "Chrome_RenderWidgetHostHWND", None)
+                    if not hwnd:
+                        break
+                    walk(self.auto.ControlFromHandle(hwnd))
+                pick = [x for x in web() if title and x[0].Name == title] or web()
+            except Exception:                           # something on screen went away while it was being read: look again
+                pass
+            if len(pick) == 1:
+                return pick[0]
+            if n + 1 < tries:
+                time.sleep(1.2)
+        return None, ""
+
+    def host(self, w):
+        """the host of the page that is really shown; "" for a page that must not get a password (plain http…)"""
+        return page_host(self.page(w)[1])
 
     def tabs(self, w):
         out = []
@@ -437,11 +495,20 @@ class ChromeUI:
     def find(self, sites, tab_title=None):
         """(window, host): a window whose active tab is on the site; else switch through its tabs (by title when one is
         given), and switch back when none is"""
-        wins = self.windows()
-        for w in wins:
+        wins, self.odd = self.windows(), False
+
+        def shown(w):
+            """the page's host when both the address bar and the page itself are on the site"""
+            if not host_matches(self.bar(w), sites):
+                return ""
             h = self.host(w)
-            if host_matches(h, sites) and (not tab_title or w.Name.startswith(tab_title)):
-                return w, h
+            self.odd = self.odd or not host_matches(h, sites)
+            return h if host_matches(h, sites) else ""
+        for w in wins:
+            if not tab_title or w.Name.startswith(tab_title):
+                h = shown(w)
+                if h:
+                    return w, h
         for w in wins:
             tabs = self.tabs(w)
             orig = next((t for t in tabs if self.is_selected(t)), None)
@@ -449,52 +516,37 @@ class ChromeUI:
             for t in cands[:40]:
                 if t is orig or not self.select(t):
                     continue
-                h = self.host(w)
-                if host_matches(h, sites):
+                h = shown(w)
+                if h:
                     return w, h
             if orig:
                 self.select(orig)
         return None, ""
 
-    def page_doc(self, w):
-        """the active tab's web page in the window's own tree: the DocumentControl named like the tab (window title
-        minus " - Google Chrome"). Exactly one or none, so the address bar and side panels (an AI chat box…) never count"""
-        title = (w.Name or "").rsplit(" - ", 1)[0]
-        docs = []
-
-        def walk(c, d=0):
-            if d > 30:
-                return
-            for ch in c.GetChildren():
-                if ch.ControlTypeName == "DocumentControl":
-                    if title and ch.Name == title:
-                        docs.append(ch)
-                else:
-                    walk(ch, d + 1)
-        walk(w)
-        return docs[0] if len(docs) == 1 else None
-
-    def fields(self, w):
-        """the active tab's input boxes in page order. Chrome shows the page under Chrome_RenderWidgetHostHWND or (seen in
-        a second window on 11-05, that HWND hidden and empty) under a DocumentControl in the window's tree; it opens
-        the page's accessibility tree on the first query, so try both and retry"""
-        hwnd = _u32.FindWindowExW(w.NativeWindowHandle, None, "Chrome_RenderWidgetHostHWND", None)
+    def fields(self, w, sites):
+        """the active page's input boxes in page order. A frame from somewhere else inside the page is left out: only frames
+        that are on the bound site themselves count"""
         for _ in range(4):
-            edits = []
+            doc, edits = self.page(w)[0], []
 
-            def walk(c, d=0):
+            def walk(c, d=0, ours=True):
                 if d > 40:
                     return
                 for ch in c.GetChildren():
-                    if ch.ControlTypeName == "EditControl" and ch.IsEnabled:
+                    inside = ours
+                    if ch.ControlTypeName == "DocumentControl":
+                        url = self.address(ch)          # "" = the <iframe> itself, its page comes right below
+                        inside = host_matches(page_host(url), sites)
+                        if url and not inside:
+                            continue
+                    elif ch.ControlTypeName == "EditControl" and ch.IsEnabled and ours:
                         edits.append(ch)
-                    walk(ch, d + 1)
-            if hwnd:
-                walk(self.auto.ControlFromHandle(hwnd))
-            if not edits:
-                doc = self.page_doc(w)
+                    walk(ch, d + 1, inside)
+            try:
                 if doc:
                     walk(doc)
+            except Exception:                           # the page changed while it was being read: look again
+                edits = []
             if edits:
                 return edits
             time.sleep(1.2)
@@ -553,10 +605,13 @@ def fill(name, only="both", tab_title=None, approve=None, ui=None):
             return False, missing_ui_text(e)
     sites = _load()[name].get("sites", [])
     w, host = ui.find(sites, tab_title)
+    if not w and getattr(ui, "odd", False):
+        return False, ("沒有填：網址列寫的是 %s，但那個分頁真正打開的網頁不是（或不是 https 加密連線）。"
+                       "請確認登入頁真的打開了再執行；如果是別人給的網頁，不要在上面登入，先告訴主人。" % "、".join(sites))
     if not w:
         return False, "Chrome 裡找不到網址是 %s 的分頁%s（先用 Chrome 打開登入頁再執行）" % (
             "、".join(sites), "（標題開頭「%s」）" % tab_title if tab_title else "")
-    user_f, pass_f = pick_fields(ui.fields(w), only, ui)
+    user_f, pass_f = pick_fields(ui.fields(w, sites), only, ui)
     what = "both" if (user_f and pass_f) else ("pass" if pass_f else ("user" if user_f else None))
     if not what:
         return False, "%s 這頁找不到可以填的%s欄位" % (host, {"pass": "密碼", "user": "帳號"}.get(only, "帳號或密碼"))
@@ -569,7 +624,7 @@ def fill(name, only="both", tab_title=None, approve=None, ui=None):
     if not entry:
         return False, "「%s」剛剛被主人刪掉了，沒有填。" % name
     sites = entry.get("sites", [])
-    user_f, pass_f = pick_fields(ui.fields(w), only, ui)
+    user_f, pass_f = pick_fields(ui.fields(w, sites), only, ui)
     done = []
     for field, key, label, kinds in ((user_f, "user", "帳號", ("both", "user")), (pass_f, "pass", "密碼", ("both", "pass"))):
         if what not in kinds:
@@ -676,7 +731,7 @@ class _FakeUI:
         self.finds += 1
         return ("win", self.hosts[0]) if host_matches(self.hosts[0], sites) else (None, "")
 
-    def fields(self, w):
+    def fields(self, w, sites):
         return self.edits
 
     def host(self, w):
@@ -706,6 +761,11 @@ def selftest():
         assert host_matches("github.com", ["github.com"]) and host_matches("login.github.com.", ["github.com"])
         for bad in ("evilgithub.com", "github.com.evil.com", "", "com"):
             assert not host_matches(bad, ["github.com"]), bad
+        assert page_host("https://www.github.com/login") == "github.com" and page_host("http://192.168.1.1/x") == "192.168.1.1"
+        assert page_host("http://localhost:3000/") == "localhost" and page_host("http://127.0.0.1:8/") == "127.0.0.1"
+        for bad in ("http://github.com/login", "http://8.8.8.8/", "file:///C:/github.com.html", "github.com/login", "", None,
+                    "data:text/html,https://github.com", "chrome://github.com/", "http://[::1"):
+            assert page_host(bad) == "", bad
         assert not host_matches("github.com", [""]) and mask("me@x.com") == "me***" and mask("abc") == "***"
 
         # store: DPAPI round trip in a temp folder, nothing readable on disk
