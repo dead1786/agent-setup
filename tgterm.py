@@ -18,7 +18,7 @@
 #   python  tgterm.py render-rules --config C --template T --out O   the rules sections the installer manages
 #   python  tgterm.py rules-record --rules R --installed I            remember each managed section's hash
 #   python  tgterm.py lock-folder         only this Windows account, SYSTEM and Administrators may open C:\AI (install and
-#                                         update do this; the old permissions are saved in perm-backup first)
+#                                         update do this; the old permissions are saved first, in %LOCALAPPDATA%\agent-setup)
 #   python  tgterm.py unlock-folder       put the saved permissions back
 # AGENT_SETUP_AGENT_DIR=<folder> points at another install folder (update.ps1 runs a downloaded tgterm.py this way).
 # Typing into the terminal (config "mode"):
@@ -2763,8 +2763,16 @@ def plan_rules(cfg, installed, template, version, old_ok=True):
 # ---------------------------------------------------------------- who may open C:\AI
 # Folders right under C:\ let every signed-in Windows account change what is inside. Another account on this computer could
 # read the Telegram token or change the program the watchdog runs every minute, so only the owner's account stays.
-PERMS = os.path.join(BASE, "perm-backup")               # acl-….txt: `icacls /save` from before the first change
-PERMS_OPEN = os.path.join(BASE, "perms-open")           # the owner put the old permissions back: updates leave them alone
+# What this remembers lives in the owner's own profile, never in C:\AI: until it is locked, others can put files there, and a
+# planted "leave it open" mark or permission backup must count for nothing.
+def perm_state(root):
+    """%LOCALAPPDATA%\\agent-setup\\perms-C__AI (bootstrap.ps1 and uninstall.ps1 build the same name)"""
+    local = os.environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), "AppData", "Local")
+    return os.path.join(local, "agent-setup", "perms-" + re.sub(r"[^A-Za-z0-9]", "_", os.path.abspath(root)))
+
+
+PERMS = perm_state(os.path.dirname(BASE))               # acl-….txt: `icacls /save` from before the folder was locked
+PERMS_OPEN = os.path.join(PERMS, "perms-open")          # the owner put the old permissions back: updates leave them alone
 SID_SYSTEM, SID_ADMINS, SID_INSTALLER = "S-1-5-18", "S-1-5-32-544", "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"
 advapi = ctypes.WinDLL("advapi32", use_last_error=True)
 advapi.GetNamedSecurityInfoW.argtypes = [wintypes.LPCWSTR, ctypes.c_int, DWORD] + [ctypes.POINTER(ctypes.c_void_p)] * 5
@@ -2864,19 +2872,44 @@ def _own_entries(sddl):
     return "P" in flags or any(len(a) > 1 and "ID" not in [a[1][i:i + 2] for i in range(0, len(a[1]), 2)] for a in aces)
 
 
+def inside_root(root, rel):
+    """the path a saved line means, or None: it must be root or below it, without going through a link or junction"""
+    path = os.path.normpath(os.path.join(os.path.dirname(root), rel))
+    if ".." in re.split(r"[\\/]", rel) or os.path.normcase(path + os.sep).find(os.path.normcase(root + os.sep)) != 0:
+        return None
+    step = path
+    while len(step) >= len(root):
+        try:
+            if os.lstat(_long(step)).st_file_attributes & 0x400:
+                return None
+        except OSError:
+            return None
+        step = os.path.dirname(step)
+    return path
+
+
 def put_perms_back(root, saved):
     """the permissions in an `icacls /save` file -> what failed. (`icacls /restore` itself only works for an administrator.)
-    The top folder first, Windows passes it on to everything below; then the items that had entries of their own"""
+    Items that had entries of their own first, the top folder last: Windows passes it on to everything below, and nobody
+    else can get in while this runs"""
     with open(saved, encoding="utf-16-le") as f:
         lines = f.read().lstrip("\ufeff").splitlines()
-    failed, top = [], os.path.dirname(root)
-    for n, (rel, sddl) in enumerate(zip(lines[::2], lines[1::2])):
-        path = os.path.join(top, rel.strip())
-        if (n and not _own_entries(sddl)) or not os.path.lexists(path):
+    pairs = [(rel.strip(), sddl.strip()) for rel, sddl in zip(lines[::2], lines[1::2])]
+    if not pairs or os.path.normcase(pairs[0][0]) != os.path.normcase(os.path.basename(root)):
+        return ["%s（備份不是這個資料夾的）" % root]
+    failed = []
+    for n, (rel, sddl) in list(enumerate(pairs))[:0:-1] + [(0, pairs[0])]:
+        if n and not _own_entries(sddl):
+            continue
+        path = inside_root(root, rel)
+        if not path:
+            if n and not os.path.lexists(os.path.join(os.path.dirname(root), rel)):
+                continue                                # deleted since
+            failed.append("%s（不在資料夾裡，或中間是連結，沒有動）" % (rel if n else root))
             continue
         sd, dacl, here, dflt = ctypes.c_void_p(), ctypes.c_void_p(), BOOL(), BOOL()
         try:
-            if not advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.strip(), 1, ctypes.byref(sd), None):
+            if not advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, ctypes.byref(sd), None):
                 raise ctypes.WinError(ctypes.get_last_error())
             advapi.GetSecurityDescriptorDacl(sd, ctypes.byref(here), ctypes.byref(dacl), ctypes.byref(dflt))
             cut = "P" in sddl[2:].split("(", 1)[0]
@@ -2901,15 +2934,13 @@ def folder_to_lock():
     return root
 
 
-def save_perms(root, links):
-    """`icacls /save` of the whole folder, once: the permissions from before the first lock -> the file.
-    icacls also walks into links; those lines are left out, so putting back never touches anything outside"""
+def save_perms(root, links, use_raw=False):
+    """`icacls /save` of the whole folder as it is now -> the file. use_raw: bootstrap.ps1 locked it a moment ago and saved
+    it before that. icacls also walks into links; those lines are left out, so putting back never touches anything outside"""
     old, raw = perm_backups(), os.path.join(PERMS, "acl-raw.tmp")
-    if old:
-        return old[0]
     tmp, text = os.path.join(os.environ.get("TEMP") or BASE, "agent-acl-%s.txt" % uuid.uuid4().hex), ""
     try:
-        if os.path.exists(raw):                         # bootstrap.ps1 locked the folder before this program was here
+        if use_raw:                                     # bootstrap.ps1 locked the folder before this program was here
             shutil.move(raw, tmp)
         else:
             text = _icacls(root, "/save", tmp, "/T", "/C", "/L", "/Q")[1]
@@ -2924,6 +2955,8 @@ def save_perms(root, links):
             if not (skip and lines[i].strip().startswith(skip)):
                 kept += lines[i:i + 2]
         os.makedirs(PERMS, exist_ok=True)
+        for p in old:                                   # from an earlier lock (or an earlier C:\AI): no longer what was there
+            os.replace(p, p + ".used")
         path = os.path.join(PERMS, "acl-%s.txt" % time.strftime("%Y%m%d-%H%M%S"))
         with open(path, "w", encoding="utf-16-le", newline="") as f:
             f.write("\n".join(kept) + "\n")
@@ -2936,7 +2969,7 @@ def save_perms(root, links):
 
 
 def perm_backups():
-    """oldest first: the oldest is how it was before the first lock"""
+    """how it was before the folder was locked (at most one; earlier ones are renamed to .used)"""
     try:
         return [os.path.join(PERMS, n) for n in sorted(os.listdir(PERMS)) if re.fullmatch(r"acl-[\d-]+\.txt", n)]
     except OSError:
@@ -2946,8 +2979,6 @@ def perm_backups():
 def lock_folder(ask=False):
     """only this Windows account, SYSTEM and Administrators may open the install folder -> a line for the report, "" when
     nothing changed. ask: the owner typed lock-folder, which also ends an earlier unlock-folder"""
-    if os.path.exists(PERMS_OPEN) and not ask:
-        return ""
     root = folder_to_lock()
     me, buf = my_sid()
     if me in (SID_SYSTEM, "S-1-5-19", "S-1-5-20"):
@@ -2958,16 +2989,20 @@ def lock_folder(ask=False):
         if os.path.exists(p) and read_acl(p)[0] not in trusted:
             raise UpdateError("%s 的擁有者是另一個 Windows 帳號，沒有改權限。請確認這台電腦還有誰在用；不認得的話，"
                               "到 @BotFather 換一組 token 再重新安裝" % p)
+    if os.path.exists(PERMS_OPEN) and not ask:          # only after the check above: who made the folder always matters
+        return ""
     items = list(walk_items(root))
     _, closed, who = read_acl(root)
     before = closed and {s for s, _ in who} <= good
-    backup = None if before and not os.path.exists(os.path.join(PERMS, "acl-raw.tmp")) else save_perms(root, [p for p, link in items if link])
+    raw = before and os.path.exists(os.path.join(PERMS, "acl-raw.tmp"))
+    backup = save_perms(root, [p for p, link in items if link], raw) if raw or not before else None
     # also when it is locked already: files moved in from elsewhere keep their old permissions until this passes over them
     code, text = _icacls(root, "/inheritance:r", "/grant:r", "*%s:(OI)(CI)F" % me, "*%s:(OI)(CI)F" % SID_SYSTEM, "*%s:(OI)(CI)F" % SID_ADMINS, "/Q")
     if code:
         if backup:
             put_perms_back(root, backup)
-        raise UpdateError("Windows 不讓改（%s），已放回原本的權限" % text[-200:])
+        raise UpdateError("Windows 不讓改，權限維持原樣。這台多半是用系統管理員裝的：請在開始功能表找 PowerShell，按右鍵選"
+                          "「以系統管理員身分執行」，貼上這行跑一次就好：%s %s lock-folder" % (python_exe(), os.path.join(BASE, "tgterm.py")))
     for other in {s for s, _ in read_acl(root)[2]} - good:   # written on the folder itself for somebody else
         _icacls(root, "/remove", "*" + other, "/Q")
     if {s for s, _ in read_acl(root)[2]} - good:
@@ -3018,6 +3053,7 @@ def lock_folder(ask=False):
 def unlock_folder():
     """the permissions from before the first lock"""
     root, old = folder_to_lock(), perm_backups()
+    os.makedirs(PERMS, exist_ok=True)
     if old:
         failed = put_perms_back(root, old[0])
     else:                                               # installed locked: what any new folder there would get
@@ -4312,7 +4348,9 @@ def selftest_folder():
     saved, d = (BASE, CFG, PERMS, PERMS_OPEN, UPDATE_LOG), os.path.realpath(tempfile.mkdtemp())
     root, out = os.path.join(d, "AI"), os.path.join(d, "outside")
     BASE = os.path.join(root, ".agent")
-    CFG, PERMS, PERMS_OPEN, UPDATE_LOG = (os.path.join(BASE, n) for n in ("config.json", "perm-backup", "perms-open", "update.log"))
+    CFG, UPDATE_LOG = os.path.join(BASE, "config.json"), os.path.join(BASE, "update.log")
+    PERMS = os.path.join(d, "state")
+    PERMS_OPEN = os.path.join(PERMS, "perms-open")
     users, me = "S-1-5-32-545", my_sid()[0]
     others = lambda p: {s for s, _ in read_acl(p)[2]} - {me, SID_SYSTEM, SID_ADMINS}
     try:
@@ -4326,6 +4364,13 @@ def selftest_folder():
         _icacls(root, "/grant", "*S-1-5-32-546:(OI)(CI)F", "/Q")                      # and one on the top folder itself
         _icacls(own, "/grant", "*S-1-5-11:M", "/Q")                                   # an entry of its own, not inherited
         subprocess.run(["cmd", "/c", "mklink", "/J", os.path.join(root, "link"), out], capture_output=True, creationflags=CREATE_NO_WINDOW)
+        # what another account could have left there before the lock: a mark, and a backup that points outside
+        write_text(os.path.join(BASE, "perms-open"), "x")
+        evil = "AI\nD:AI(A;OICI;FA;;;AU)\nAI\\..\\outside\\far.txt\nD:P(A;;FA;;;AU)\nAI\\link\\far.txt\nD:P(A;;FA;;;AU)\nC:\\x\nD:P(A;;FA;;;AU)\n"
+        for n in ("acl-0.txt", "acl-20200101-000000.txt", "acl-raw.tmp"):
+            os.makedirs(os.path.join(BASE, "perm-backup"), exist_ok=True)
+            with open(os.path.join(BASE, "perm-backup", n), "w", encoding="utf-16-le", newline="") as f:
+                f.write(evil)
         before = {p: read_acl(p) for p in (root, BASE, CFG, own, out, far)}
         assert users in others(CFG) and "S-1-5-11" in others(own)
         text = lock_folder()
@@ -4342,6 +4387,22 @@ def selftest_folder():
         assert all(read_acl(p) == before[p] for p in before), [(p, read_acl(p), before[p]) for p in before if read_acl(p) != before[p]]
         assert lock_folder() == "" and users in others(CFG)                           # the owner's choice stays through updates
         assert "已收緊" in lock_folder(ask=True) and not others(CFG) and not os.path.exists(PERMS_OPEN)
+        assert "已放回" in unlock_folder() and all(read_acl(p) == before[p] for p in before)      # and a second time
+        # even a bad backup in the right place touches nothing outside, and says so
+        lock_folder(ask=True)
+        with open(perm_backups()[0], "w", encoding="utf-16-le", newline="") as f:
+            f.write(evil)
+        text = unlock_folder()
+        assert "有 2 個檔案沒還原" in text and read_acl(far) == before[far] and read_acl(out) == before[out], text
+        with open(os.path.join(PERMS, "acl-20260101-000000.txt"), "w", encoding="utf-16-le", newline="") as f:
+            f.write("Other\nD:AI(A;OICI;FA;;;AU)\n")
+        now = read_acl(root)
+        try:
+            unlock_folder()
+            raise AssertionError("took another folder's backup")
+        except UpdateError:
+            assert read_acl(root) == now
+        assert perm_state("C:\\AI").endswith("\\agent-setup\\perms-C__AI")
         for bad in (os.path.join(d, "AI"), os.path.join(os.path.expanduser("~"), ".agent"), "C:\\.agent"):
             BASE = bad
             try:

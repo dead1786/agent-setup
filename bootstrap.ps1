@@ -27,6 +27,10 @@ $Programs  = Join-Path $env:LOCALAPPDATA 'Programs'
 $GitDir    = Join-Path $Programs 'PortableGit'
 $NodeDir   = Join-Path $Programs 'nodejs'
 $WingetLinks = Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Links'
+# folder permissions: the saved old ones and the owner's "leave it open" mark. In the owner's profile, not in C:\AI, where
+# another account could put such files before the folder is locked (same name as tgterm.py perm_state)
+$PermState = Join-Path $env:LOCALAPPDATA ('agent-setup\perms-' + ($Root -replace '[^A-Za-z0-9]', '_'))
+$PermsOpen = Join-Path $PermState 'perms-open'
 $PyDir     = Join-Path $AgentDir 'py'
 $Py        = Join-Path $PyDir 'Scripts\python.exe'
 $Pyw       = Join-Path $PyDir 'Scripts\pythonw.exe'
@@ -127,7 +131,6 @@ function Protect-Root {
     $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
     $keep = @($me, 'S-1-5-18', 'S-1-5-32-544')
     $sid = [Security.Principal.SecurityIdentifier]
-    if (Test-Path -LiteralPath (Join-Path $AgentDir 'perms-open')) { Say '    你之前選擇放回原本的權限（unlock-folder），這次也不改' 'Yellow'; return }
     $new = -not (Test-Path -LiteralPath $Root)
     if ($new) { New-Item -ItemType Directory -Path $Root | Out-Null }
     foreach ($p in $Root, $AgentDir, $CfgPath, $Tgterm, $PyDir, $Py, $Pyw, (Join-Path $AgentDir 'run-agent.ps1'), $ToolsDir, $McpDir) {
@@ -137,25 +140,24 @@ function Protect-Root {
             throw "$p 是這台電腦上另一個 Windows 帳號建立的，為了安全先停下來。請確認是誰放的；不需要的話，把 $Root 改名或刪掉再重新安裝。"
         }
     }
+    # only after the owner check: who made the folder matters also when it stays open
+    if (Test-Path -LiteralPath $PermsOpen) { Say '    你之前選擇放回原本的權限（unlock-folder），這次也不改' 'Yellow'; return }
     $acl = Get-Acl -LiteralPath $Root
     $who = @($acl.GetAccessRules($true, $true, $sid) | ForEach-Object { $_.IdentityReference.Value } | Where-Object { $keep -notcontains $_ })
     if ($acl.AreAccessRulesProtected -and -not $who.Count) { Say '    已經是收緊的' 'DarkGray'; return }
     $raw = $null
     if (-not $new) {
-        $raw = Join-Path $env:TEMP ('agent-acl-' + [guid]::NewGuid().ToString('N') + '.txt')
+        New-Item -ItemType Directory -Force -Path $PermState | Out-Null
+        $raw = Join-Path $PermState 'acl-raw.tmp'
+        Remove-Item -LiteralPath $raw -Force -ErrorAction SilentlyContinue
         icacls.exe $Root /save $raw /T /C /L /Q | Out-Null
         if (-not (Test-Path -LiteralPath $raw)) { throw "原本的權限沒有存成功，所以沒有改 $Root" }
     }
     icacls.exe $Root /inheritance:r /grant:r "*${me}:(OI)(CI)F" '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' /Q | Out-Null
-    Check "icacls $Root"
+    if ($LASTEXITCODE -ne 0) { throw "Windows 不讓改 $Root 的權限（這個資料夾多半是用系統管理員建的）。請用「以系統管理員身分執行」開 PowerShell，貼上這行，再回來重新安裝：icacls $Root /grant `"*${me}:(OI)(CI)F`"" }
     # entries written on the folder itself for somebody else are not inherited: take them out one by one
     foreach ($other in ($who | Select-Object -Unique)) { icacls.exe $Root /remove "*$other" /Q | Out-Null }
     $left = @((Get-Acl -LiteralPath $Root).GetAccessRules($true, $true, $sid) | Where-Object { $keep -notcontains $_.IdentityReference.Value })
-    if ($raw) {
-        $perms = Join-Path $AgentDir 'perm-backup'
-        New-Item -ItemType Directory -Force -Path $perms | Out-Null
-        Move-Item -LiteralPath $raw (Join-Path $perms 'acl-raw.tmp') -Force
-    }
     if ($left.Count) { throw "$Root 還有別的帳號能打開，權限沒有收成功" }
     Say "    $Root 只有你這個 Windows 帳號、系統和系統管理員能打開" 'Green'
 }
@@ -418,7 +420,7 @@ Step '輔助程式（Telegram 橋接、看門狗、LINE／視窗送字、說明�
     & $Py (Join-Path $AgentDir 'winsend.py') selftest; Check 'winsend selftest'
     & $Py (Join-Path $AgentDir 'guard.py') selftest; Check 'guard selftest'
     & $Py (Join-Path $AgentDir 'winject\cli.py') selftest --dir $env:TEMP; Check 'winject selftest'
-    if (-not (Test-Path (Join-Path $AgentDir 'perms-open'))) { & $Py $Tgterm lock-folder; Check 'lock-folder' }
+    if (-not (Test-Path -LiteralPath $PermsOpen)) { & $Py $Tgterm lock-folder; Check 'lock-folder' }
 }
 
 if ($tg) {
@@ -816,7 +818,7 @@ if ($tg) {
 $acl = Get-Acl '__ROOT__'
 $others = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) | ForEach-Object { $_.IdentityReference.Value } |
     Where-Object { @([Security.Principal.WindowsIdentity]::GetCurrent().User.Value, 'S-1-5-18', 'S-1-5-32-544') -notcontains $_ } | Select-Object -Unique)
-if (Test-Path (Join-Path $agentDir 'perms-open')) { Warn 'folder permissions' '你選擇放回原本的權限（unlock-folder）' }
+if (Test-Path -LiteralPath '__PERMSOPEN__') { Warn 'folder permissions' '你選擇放回原本的權限（unlock-folder）' }
 else { Result 'folder permissions' ($acl.AreAccessRulesProtected -and -not $others.Count) ('only this account, SYSTEM, Administrators' + $(if ($others.Count) { '; also: ' + ($others -join ' ') })) }
 
 Section 'windows-mcp'
@@ -961,7 +963,7 @@ $warns = @($results.Values | Where-Object { $_ -like 'WARN*' }).Count
 Write-Output ('TOTAL ' + $results.Count + ' checks, ' + $fails + ' failed' + $(if ($warns) { ', ' + $warns + ' warning(s)' } else { '' }))
 '@
 $map = @{ '__AI__' = $ai; '__NAME__' = $agentName; '__TG__' = $(if ($tg) { '$true' } else { '$false' }); '__AGENTDIR__' = $AgentDir
-    '__PY__' = $Py; '__MCPDIR__' = $McpDir; '__MCPCOMMIT__' = $McpCommit; '__RULES__' = $RulesPath; '__ROOT__' = $Root; '__TASK__' = $TaskName
+    '__PY__' = $Py; '__MCPDIR__' = $McpDir; '__MCPCOMMIT__' = $McpCommit; '__PERMSOPEN__' = $PermsOpen; '__RULES__' = $RulesPath; '__ROOT__' = $Root; '__TASK__' = $TaskName
     '__CLAUDE__' = $(if ($NeedClaude) { '$true' } else { '$false' }); '__REMOTE__' = $(if ($remote) { '$true' } else { '$false' }) }
 $VerifyPath = Join-Path $SetupDir 'verify.ps1'
 Write-Text $VerifyPath (Fill $verify $map) -Bom

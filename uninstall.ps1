@@ -101,7 +101,8 @@ if ($keepMemory) {
 $guard = Join-Path $AgentDir 'guard.py'
 if ((Test-Path $Py) -and (Test-Path $guard)) { & $Py $guard remove | Out-Host }
 # C:\AI was here before the install and stays: give it back the permissions it had
-if ($rootPre -and (Test-Path $Py) -and (Test-Path (Join-Path $AgentDir 'perm-backup')) -and -not (Test-Path (Join-Path $AgentDir 'perms-open'))) { & $Py $Tgterm unlock-folder | Out-Host }
+$permState = Join-Path $env:LOCALAPPDATA ('agent-setup\perms-' + ($Root -replace '[^A-Za-z0-9]', '_'))
+if ($rootPre -and (Test-Path $Py) -and (Test-Path (Join-Path $permState 'acl-*.txt')) -and -not (Test-Path (Join-Path $permState 'perms-open'))) { & $Py $Tgterm unlock-folder | Out-Host }
 if ((Test-Path $Py) -and (Test-Path $Tgterm)) {
     $restore = { param($file, [string[]]$keys)
         if (Test-Path -LiteralPath $file) {
@@ -163,6 +164,7 @@ if ($rootPre) {
     Remove-Path $Root
 }
 Remove-Path $SetupDir
+Remove-Path (Join-Path $env:LOCALAPPDATA 'agent-setup')  # saved folder permissions; a later install starts fresh
 Remove-Path (Join-Path ([Environment]::GetFolderPath('Startup')) 'agent-tg-bridge.vbs')
 Remove-Path (Join-Path $HOME '.cache\huggingface\hub\models--Systran--faster-whisper-small')   # the voice model (~500MB)
 if ($drop.uv) {                                         # last: nothing above needs uv any more

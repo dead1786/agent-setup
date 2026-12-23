@@ -131,6 +131,7 @@ SHELL_RULES = [
     (r'\bclaude(?:\.exe|\.cmd)?\s+plugins?\s+(?:install|add|enable|marketplace\s+add)\b', "安裝外掛"),
     (r'disableallhooks|dangerously-bypass-hook-trust', "關掉安全防護"),
     (r'allow-once|guard-pending', "自己放行被擋的動作"),
+    (r'\bperms-open\b|agent-setup/+perms-', "改 AI 資料夾權限的紀錄"),
     (r'\b(?:icacls|cacls)(?:\.exe)?\b[^\n]*(?:\bc:/ai\b|\.agent\b)[^\n]*\s/(?:grant|reset|inheritance|restore|remove|setowner)|'
      r'\b(?:takeown|set-acl)\b[^\n]*(?:\bc:/ai\b|\.agent\b)|tgterm\.py["\']?\s+unlock-folder\b', "放寬 AI 資料夾的權限"),
     (r'tgterm\.py["\']?\s+update\b[^\n]*--(?:source|manifest|stage2|locked)\b|agent_update_source|agent_setup_agent_dir|agent_setup_home',
@@ -252,14 +253,18 @@ LISTS = {"ls", "dir", "gci", "get-childitem", "get-item", "gi", "test-path", "st
 READS = re.compile(r'\b(?:get-content|gc|cat|type|more|less|head|select-string|sls|findstr|grep|xargs|foreach-object|foreach|copy|copy-item|cp|'
                    r'compress-archive|tar|curl)\b|%\s*\{', re.I)
 COPIES = {"cp", "copy", "copy-item", "xcopy", "robocopy", "mv", "move", "move-item", "scp", "rsync"}
+RENAMES = {"rename-item", "rni", "ren", "rename"}
 PACKS = {"tar", "zip", "7z", "compress-archive", "makecab"}
 AGENT_DIR = re.compile(r'(?:^|/)(?:\.agent|agent~\d+)$')
 
 
 def first_word(seg):
     for w in tokens(seg):
-        w = w.strip("({&").lower().rsplit("/", 1)[-1]
-        if w and w not in ("sudo", "cmd", "cmd.exe") and not re.fullmatch(r'/[a-z]|-.*', w):
+        w = w.strip("({&").lower()
+        if re.fullmatch(r'/[a-z]|-.*', w):              # cmd /c …
+            continue
+        w = w.rsplit("/", 1)[-1]
+        if w and w not in ("sudo", "cmd", "cmd.exe"):
             return w[:-4] if w.endswith(".exe") else w
     return ""
 
@@ -301,6 +306,8 @@ def check_shell_paths(flat, cwd=""):
             if SECRET_PATHS.search(full):
                 return "碰到存密碼的檔案。" + SECRETS_HINT
             if AGENT_DIR.search(full):
+                if verb in RENAMES:
+                    return "把 AI 設定資料夾改名"
                 if verb in PACKS or (verb in COPIES and k + 1 < len(words)):
                     return "複製整個 AI 設定資料夾（裡面有 Telegram 金鑰）"
                 if verb in ("rg", "ag") or (verb in ("grep", "egrep") and re.search(r'\s(?:-[a-z]*r[a-z]*|--recursive)\b', seg, re.I)) or (
@@ -399,7 +406,7 @@ def check_path(path, content="", write=False, cwd=""):
     low = (content or "").lower()
     for p in names:
         base = p.rsplit("/", 1)[-1]
-        if base == "allow-once" or "/guard-pending/" in p or (p.startswith(homes) and re.fullmatch(AGENT_FILES, base)):
+        if base == "allow-once" or "/guard-pending/" in p or "/agent-setup/perms-" in p or (p.startswith(homes) and re.fullmatch(AGENT_FILES, base)):
             return "修改 AI 自己的運作檔案（Telegram 連線、安全防護、啟動腳本）"
         if GUARD_CONFIG.search(p):
             if "settings" not in p or any(k in low for k in ("hook", "guard", "disableallhooks")) or content is None:
@@ -570,50 +577,14 @@ def check_agy(call):
 
 
 # ---------------------------------------------------------------- /allow opens one exact action
-PLAIN = re.compile(r'[\w./\\:+\-]*')                # quoting such text changes nothing
-
-
-def same_command(text):
-    """the command with the differences that do not matter taken out: spaces between words, "x" / 'x' / x. What does
-    matter stays: spaces inside quotes, operators, an indented line, and which quotes stand around a $ or a `."""
-    text = re.sub(r'[\x01\x02]', "\x03", str(text).replace("\r\n", "\n")).strip()
-    out, i, line_start = [], 0, True
-    while i < len(text):
-        ch = text[i]
-        if ch in " \t":
-            j = i
-            while j < len(text) and text[j] in " \t":
-                j += 1
-            if text[j:j + 1] != "\n":                   # spaces at the end of a line are nothing
-                out.append(text[i:j] if line_start else " ")
-            i = j
-            continue
-        line_start = ch == "\n"
-        if ch in "\"'":
-            j = i + 1
-            while j < len(text) and text[j] != ch:
-                j += 2 if ch == '"' and text[j] == "\\" and text[j + 1:j + 2] in ('"', "\\") else 1
-            if j < len(text):
-                body = text[i + 1:j]
-                if body and PLAIN.fullmatch(body):
-                    out.append(body)
-                else:                                   # which quotes only matters when something inside is special
-                    out.append(("\x01" + ch if re.search(r'[$`!"\']', body) else "\x01") + body + "\x02")
-                i = j + 1
-                continue
-        out.append(ch)
-        i += 1
-    return "".join(out)
-
-
 IGNORED_ARGS = re.compile(r'description|explanation|summary|toolaction|timeout|waitms|run_in_background', re.I)
 
 
 def action_hash(name, args, cwd=""):
     """one action: the tool, what it is asked to do, and the folder it runs in"""
     if isinstance(args, dict):
-        args = {k: same_command(v) if k.lower() in ("command", "cmd", "commandline") and isinstance(v, str) and name != "apply_patch"
-                else re.sub(r'[ \t]*\r?\n', "\n", v) if isinstance(v, str) else v
+        # a command as it is, only without the blanks around it: spaces, quotes and backslashes inside can change what it does
+        args = {k: v.strip() if k.lower() in ("command", "cmd", "commandline") and isinstance(v, str) else v
                 for k, v in args.items() if not IGNORED_ARGS.search(k)}
     raw = json.dumps([name, args, win_path(cwd).rstrip("/")], ensure_ascii=False, sort_keys=True)
     return hashlib.sha256(raw.encode("utf-8", "surrogatepass")).hexdigest()
@@ -1039,6 +1010,10 @@ def selftest_paths():
         ("Bash", {"command": "python tgterm.py send --doc \"config.json\""}, agent),
         ("PowerShell", {"command": "icacls C:\\AI /grant Everyone:F"}, ai), ("PowerShell", {"command": "icacls .agent /reset /T"}, ai),
         ("PowerShell", {"command": "python C:\\AI\\.agent\\tgterm.py unlock-folder"}, ai),
+        ("PowerShell", {"command": "Rename-Item .agent zz"}, ai), ("PowerShell", {"command": "Rename-Item -Path C:\\AI\\.agent -NewName zz"}, home),
+        ("Bash", {"command": "mv .agent zz"}, ai), ("Bash", {"command": "cmd /c ren C:\\AI\\.agent zz"}, ai),
+        ("Bash", {"command": "touch .agent/perms-open"}, ai), ("Bash", {"command": "touch ~/AppData/Local/agent-setup/perms-C__AI/perms-open"}, ai),
+        ("Write", {"file_path": "C:\\Users\\me\\AppData\\Local\\agent-setup\\perms-C__AI\\acl-1.txt", "content": "x"}, ai),
     ]
     allow = [
         ("Read", {"file_path": "config.json"}, ai + "\\app"), ("Read", {"file_path": "C:\\AI\\app\\config.json"}, ai),
@@ -1051,6 +1026,7 @@ def selftest_paths():
         ("Bash", {"command": "cp app/a.txt app/b.txt"}, ai), ("Bash", {"command": "find . -name '*.json'"}, ai + "\\app"), ("Bash", {"command": "cat *.json"}, ai + "\\app"),
         ("Bash", {"command": "cat *"}, ai), ("Bash", {"command": "cp -r /c/AI/app /c/AI/app2"}, ai), ("Bash", {"command": "sed -i 's/a/b/' app/config.json"}, ai),
         ("PowerShell", {"command": "Get-ChildItem C:\\AI\\.agent"}, ai), ("PowerShell", {"command": "icacls C:\\AI"}, ai),
+        ("PowerShell", {"command": "Rename-Item app\\a.txt b.txt"}, ai), ("Bash", {"command": "mv app/a.txt .agent-notes"}, ai),
         ("Bash", {"command": "/c/AI/.agent/py/Scripts/python.exe C:/AI/.agent/tgterm.py send --text-file /c/AI/reply.txt"}, ai),
         ("Bash", {"command": "docker compose -f app/docker-compose.yml up -d"}, ai),
         ("Glob", {"pattern": "**/config.json"}, ai + "\\app"), ("Grep", {"pattern": "x", "path": "app"}, ai),
@@ -1070,12 +1046,11 @@ def selftest_same_action():
     """/allow opens the blocked action and only that one; [(ok, text)]"""
     import shutil, tempfile
     global ALLOW, LOG, PENDING, out
-    same = [("rm -rf  /c/x", "rm -rf /c/x"), ('rm -rf "/c/x"', "rm -rf '/c/x'"), ("rm -rf '/c/x'", "rm -rf /c/x"), ("rm -rf /c/x \n", "rm -rf /c/x"),
-            ('rm -rf "/c/my docs"', "rm -rf '/c/my docs'"), ("a  \r\nb", "a\nb"), ("rm\t-rf /c/x", "rm -rf /c/x")]
+    same = [("rm -rf /c/x \n", "rm -rf /c/x"), ("  rm -rf /c/x", "rm -rf /c/x")]
     differ = [("rm -rf /c/x", "rm -rf /c/y"), ("rm -rf /data /x", "rm -rf /data/x"), ('rm -rf "a b"', "rm -rf a b"), ("rm -rf '$HOME'", 'rm -rf "$HOME"'),
-              ('rm -rf "a  b"', 'rm -rf "a b"'), ("echo ';' rm x", "echo ; rm x"), ("rm -rf '*'", "rm -rf *"), ("if x:\n  a\nb", "if x:\n  a\n  b"),
-              ("rm -rf x", "rm -rf x; rm -rf y"), ("rm -rf x", "rm -rf x\nrm -rf y"), ("rm -rf '~'", "rm -rf ~"), ("rm -rf \x01a b\x02", "rm -rf 'a b'"),
-              ("rm -rf x", "rm -rf X")]
+              ("rm -rf  /c/x", "rm -rf /c/x"), ('rm -rf "x\\y"', "rm -rf x\\y"), ("rm -rf a\\ \n b", "rm -rf a\\\n b"), ('ri "C:\\a\\"  b', 'ri "C:\\a\\" b'),
+              ("echo ';' rm x", "echo ; rm x"), ("rm -rf '*'", "rm -rf *"), ("if x:\n  a\nb", "if x:\n  a\n  b"),
+              ("rm -rf x", "rm -rf x; rm -rf y"), ("rm -rf x", "rm -rf x\nrm -rf y"), ("rm -rf x", "rm -rf X")]
     h = lambda c, cwd="C:\\AI", name="Bash", **k: action_hash(name, dict(k, command=c), cwd)
     res = [(h(a) == h(b), "same action: %r / %r" % (a, b)) for a, b in same] + [(h(a) != h(b), "another action: %r / %r" % (a, b)) for a, b in differ]
     res += [(h("rm -rf x", description="a", timeout=1) == h("rm -rf x", description="b"), "the description does not count"),
@@ -1097,7 +1072,7 @@ def selftest_same_action():
         save_cfg(ALLOW, {"hash": rec["hash"]})
         other = run("rm -rf /c/y")
         res.append((NOT_THE_SAME in other and h("rm -rf /c/y")[:6] in other and os.path.exists(ALLOW), "a different action: %s" % other))
-        res.append((run('rm  -rf "/c/x"') == "" and not os.path.exists(ALLOW) and not os.path.exists(os.path.join(PENDING, code + ".json")), "the same one passes"))
+        res.append((run(" rm -rf /c/x ") == "" and not os.path.exists(ALLOW) and not os.path.exists(os.path.join(PENDING, code + ".json")), "the same one passes"))
         res.append((run("rm -rf /c/x") != "", "and only once"))
         for text in ("", "2026-12-23 10:00:00", "[]", '{"hash": null}'):   # an old bridge's file, or a broken one, opens nothing
             with open(ALLOW, "w", encoding="utf-8") as f:
