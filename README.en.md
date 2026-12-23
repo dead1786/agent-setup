@@ -53,7 +53,7 @@ irm https://raw.githubusercontent.com/dead1786/agent-setup/main/bootstrap.ps1 | 
 | `/restart` | Reopen the AI window (continues the conversation) |
 | `/new` | Reopen with a fresh conversation |
 | `/screen` | Send you a screenshot of the PC |
-| `/allow` | Let the action the guard just blocked through once (valid 10 minutes) |
+| `/allow` | Let the one action the guard just blocked through once (valid 10 minutes; a changed action is blocked again; add the code when several were blocked) |
 | `/update` / `/還原` | Update to the latest version / roll back |
 | `/密碼` | Password vault: save, list and delete logins |
 
