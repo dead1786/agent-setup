@@ -100,6 +100,8 @@ if ($keepMemory) {
 # go, hooks the user added stay
 $guard = Join-Path $AgentDir 'guard.py'
 if ((Test-Path $Py) -and (Test-Path $guard)) { & $Py $guard remove | Out-Host }
+# C:\AI was here before the install and stays: give it back the permissions it had
+if ($rootPre -and (Test-Path $Py) -and (Test-Path (Join-Path $AgentDir 'perm-backup')) -and -not (Test-Path (Join-Path $AgentDir 'perms-open'))) { & $Py $Tgterm unlock-folder | Out-Host }
 if ((Test-Path $Py) -and (Test-Path $Tgterm)) {
     $restore = { param($file, [string[]]$keys)
         if (Test-Path -LiteralPath $file) {

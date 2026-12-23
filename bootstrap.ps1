@@ -60,6 +60,11 @@ $PinFiles  = [ordered]@{
     'statusline.sh'              = '6752be8b23865fac204289828905ac0d0ceaad93fa89cb87fed197a6bc54bd21'
     'hooks/subagent-model-required.py' = 'e84daae1116bb1001d8f989010d0aa683183032c18c6d7c8ed4ee587a4d9091d'
 }
+# third-party programs, pinned as well: Windows-MCP by commit (v0.9.1; git checks the content against it, its uv.lock pins the
+# packages by hash) and Node.js by the SHA-256 from nodejs.org. To move to a newer one: read what changed, then edit these lines
+$McpCommit = '56c1a83e436abb7dd5c017d8b013c20dc8a6f3d3'
+$NodeVer   = 'v22.24.0'
+$NodeSha   = '4263b6f719b291ceec663d4416100e745429f3981e76eb97d362409e635e3366'
 $Skills = @('winsend', 'memory-rag', 'winject', 'alarm-system', 'watchdog-alert')
 $script:PathAdded = @()
 $RootPreexisted = (Test-Path $Root) -and -not (Test-Path (Join-Path $Root '.agent'))   # the user's own C:\AI
@@ -110,6 +115,59 @@ function Download($url, $out) {
     if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
     Invoke-WebRequest -Uri $url -OutFile $out -UseBasicParsing
 }
+function Download-Checked($url, $out, $sha) {
+    Download $url $out
+    $hash = (Get-FileHash -LiteralPath $out -Algorithm SHA256).Hash.ToLower()
+    if ($hash -ne $sha) { Remove-Item -LiteralPath $out -Force; throw "$url checksum mismatch: $hash" }
+}
+function Protect-Root {
+    # folders right under C:\ let every Windows account on this computer change what is inside: only this account, SYSTEM and
+    # Administrators stay. Runs before anything in C:\AI is used, so files another account put there are never started.
+    # tgterm.py lock-folder goes over the single files later; `tgterm.py unlock-folder` puts the old permissions back
+    $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $keep = @($me, 'S-1-5-18', 'S-1-5-32-544')
+    $sid = [Security.Principal.SecurityIdentifier]
+    if (Test-Path -LiteralPath (Join-Path $AgentDir 'perms-open')) { Say '    你之前選擇放回原本的權限（unlock-folder），這次也不改' 'Yellow'; return }
+    if (-not (Test-Path -LiteralPath $Root)) { New-Item -ItemType Directory -Path $Root | Out-Null }
+    foreach ($p in $Root, $AgentDir, $CfgPath, $Tgterm, $PyDir, $Py, $Pyw, (Join-Path $AgentDir 'run-agent.ps1'), $ToolsDir, $McpDir) {
+        if (-not (Test-Path -LiteralPath $p)) { continue }
+        $owner = (Get-Acl -LiteralPath $p).GetOwner($sid).Value
+        if (($keep + 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464') -notcontains $owner) {
+            throw "$p 是這台電腦上另一個 Windows 帳號建立的，為了安全先停下來。請確認是誰放的；不需要的話，把 $Root 改名或刪掉再重新安裝。"
+        }
+    }
+    $acl = Get-Acl -LiteralPath $Root
+    $who = @($acl.GetAccessRules($true, $true, $sid) | ForEach-Object { $_.IdentityReference.Value } | Where-Object { $keep -notcontains $_ })
+    if ($acl.AreAccessRulesProtected -and -not $who.Count) { Say '    已經是收緊的' 'DarkGray'; return }
+    $raw = $null
+    if (Get-ChildItem -LiteralPath $Root -Force | Select-Object -First 1) {
+        $raw = Join-Path $env:TEMP ('agent-acl-' + [guid]::NewGuid().ToString('N') + '.txt')
+        icacls.exe $Root /save $raw /T /C /L /Q | Out-Null
+        if (-not (Test-Path -LiteralPath $raw)) { throw "原本的權限沒有存成功，所以沒有改 $Root" }
+    }
+    icacls.exe $Root /inheritance:r /grant:r "*${me}:(OI)(CI)F" '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' /Q | Out-Null
+    Check "icacls $Root"
+    if ($raw) {
+        $perms = Join-Path $AgentDir 'perm-backup'
+        New-Item -ItemType Directory -Force -Path $perms | Out-Null
+        Move-Item -LiteralPath $raw (Join-Path $perms 'acl-raw.tmp') -Force
+    }
+    Say "    $Root 只有你這個 Windows 帳號、系統和系統管理員能打開" 'Green'
+}
+function New-PairCode {
+    $b = New-Object byte[] 4
+    $rng = [Security.Cryptography.RandomNumberGenerator]::Create(); $rng.GetBytes($b); $rng.Dispose()
+    return '{0:d8}' -f ([BitConverter]::ToUInt32($b, 0) % 100000000)
+}
+function Find-Owner($updates, $code) {
+    # the sender of a private message that holds the code shown in this window (typed, or through the t.me/...?start= link)
+    foreach ($u in $updates) {
+        $m = $u.message
+        if (-not $m -or $m.chat.type -ne 'private' -or $m.'from'.is_bot -or $m.forward_date) { continue }
+        if ([string]$m.text -match '^\s*(?:/start(?:@\w+)?\s+)?([0-9]{4})[\s-]*([0-9]{4})\s*$' -and ($Matches[1] + $Matches[2]) -ceq $code) { return $m.'from' }
+    }
+    return $null
+}
 function Ask($q, $default) {
     if ($DryRun) { return $default }
     $a = Read-Host $q
@@ -158,6 +216,7 @@ Say '=================================================' 'Green'
 
 try {
 # ---------------------------------------------------------------- 0. pause a previous install while we work
+Step '資料夾權限（這台電腦的其他 Windows 帳號不能打開 C:\AI）' { Protect-Root }
 Step '暫停舊的設定（重新安裝時避免互搶；裝完會自動重開）' {
     if (Test-Path $AgentDir) { Set-Content -Path $Paused -Value 'setup' }
     if ((Test-Path $Py) -and (Test-Path $Tgterm) -and (Test-Path $CfgPath)) { & $Py $Tgterm close-window | Out-Host; Start-Sleep -Seconds 2 }
@@ -219,21 +278,39 @@ if ($reuse) {
     if ($tgToken -and -not $DryRun) {
         $api = "https://api.telegram.org/bot$tgToken"
         try { $wh = Invoke-RestMethod "$api/getWebhookInfo" -TimeoutSec 20; if ($wh.result.url) { $null = Invoke-RestMethod "$api/deleteWebhook" -TimeoutSec 20 } } catch {}
-        # ignore anything sent to the bot before now
-        $tgBase = 0
-        try { $old = Invoke-RestMethod "$api/getUpdates?offset=-1&timeout=0" -TimeoutSec 20; if (@($old.result).Count) { $tgBase = [long]@($old.result)[-1].update_id + 1 } } catch {}
-        while (-not $ownerId) {
-            $null = Read-Host "10) 用你自己的 Telegram 打開 @$botName，按「開始」或傳任何一句話；傳完回來這裡按 Enter"
+        # ignore anything sent to the bot before now; without that starting point nobody is paired
+        while ($null -eq $tgBase) {
             try {
-                $up = Invoke-RestMethod "$api/getUpdates?offset=$tgBase&timeout=10" -TimeoutSec 30
-                $m = @($up.result) | Where-Object { $_.message -and $_.message.chat.type -eq 'private' } | Select-Object -First 1
-                if ($m) {
-                    $ownerId = [long]$m.message.'from'.id
-                    $ownerName = (@($m.message.'from'.first_name, $m.message.'from'.last_name) -join ' ').Trim()
-                    $tgBase = [long]@($up.result)[-1].update_id + 1
+                $old = Invoke-RestMethod "$api/getUpdates?offset=-1&timeout=0" -TimeoutSec 20
+                $tgBase = if (@($old.result).Count) { [long]@($old.result)[-1].update_id + 1 } else { 0 }
+            } catch { $null = Read-Host '    連不上 Telegram，請檢查網路後按 Enter 再試一次' }
+        }
+        # the owner is whoever sends the code from this window, not whoever writes first
+        $code = $null; $wrong = 0
+        while (-not $ownerId) {
+            if (-not $code -or $wrong -ge 10) {
+                if ($code) { Say '    不對的配對碼太多次，已換一組新的' 'Yellow' }
+                $code = New-PairCode; $wrong = 0
+                Say '10) 用你自己的 Telegram 配對（只有傳對配對碼的帳號，之後才能跟 AI 對話）：' 'Cyan'
+                Say ('    配對碼：' + $code.Substring(0, 4) + ' ' + $code.Substring(4)) 'Green'
+                Say "    打開 @$botName，把上面 8 個數字傳給它；或直接用這個連結打開後按「開始」：" 'Cyan'
+                Say "    https://t.me/${botName}?start=$code" 'Cyan'
+            }
+            $null = Read-Host '    傳完回來這裡按 Enter'
+            try {
+                do {
+                    $up = @((Invoke-RestMethod "$api/getUpdates?offset=$tgBase&timeout=10" -TimeoutSec 30).result)
+                    if ($up.Count) { $tgBase = [long]$up[-1].update_id + 1 }
+                    $owner = Find-Owner $up $code
+                    if (-not $owner) { $wrong += @($up | Where-Object { $_.message -and $_.message.chat.type -eq 'private' }).Count }
+                } while (-not $owner -and $up.Count -ge 100)
+                if ($owner) {
                     $null = Invoke-RestMethod "$api/getUpdates?offset=$tgBase&timeout=0" -TimeoutSec 20
-                    Say "    抓到了：$ownerName（$ownerId）。只有這個 Telegram 帳號能跟 AI 對話。" 'Green'
-                } else { Say '    還沒收到，請再傳一次後按 Enter' 'Yellow' }
+                    $ownerName = (@($owner.first_name, $owner.last_name) -join ' ').Trim()
+                    $ownerId = [long]$owner.id
+                    Say "    配對成功：$ownerName（$ownerId）。只有這個 Telegram 帳號能跟 AI 對話。" 'Green'
+                } elseif ($up.Count) { Say ('    有收到訊息，但配對碼不對。請傳這 8 個數字：' + $code.Substring(0, 4) + ' ' + $code.Substring(4)) 'Yellow' }
+                else { Say '    還沒收到，請再傳一次後按 Enter' 'Yellow' }
             } catch { Say '    連線失敗，請再試一次' 'Yellow' }
         }
     }
@@ -336,6 +413,7 @@ Step '輔助程式（Telegram 橋接、看門狗、LINE／視窗送字、說明�
     & $Py (Join-Path $AgentDir 'winsend.py') selftest; Check 'winsend selftest'
     & $Py (Join-Path $AgentDir 'guard.py') selftest; Check 'guard selftest'
     & $Py (Join-Path $AgentDir 'winject\cli.py') selftest --dir $env:TEMP; Check 'winject selftest'
+    if (-not (Test-Path (Join-Path $AgentDir 'perms-open'))) { & $Py $Tgterm lock-folder; Check 'lock-folder' }
 }
 
 if ($tg) {
@@ -384,11 +462,8 @@ if ($NeedClaude) {
 if ($ai -eq 'codex') {
     Step 'Node.js（Codex 需要）' {
         if (-not (Test-Path (Join-Path $NodeDir 'node.exe'))) {
-            $sums = (Invoke-WebRequest -Uri 'https://nodejs.org/dist/latest-v22.x/SHASUMS256.txt' -UseBasicParsing).Content
-            $line = ($sums -split "`n") | Where-Object { $_ -match 'node-v[\d\.]+-win-x64\.zip' } | Select-Object -First 1
-            $zipName = ($line -split '\s+')[-1].Trim()
-            $zip = Join-Path $env:TEMP $zipName
-            Download "https://nodejs.org/dist/latest-v22.x/$zipName" $zip
+            $zip = Join-Path $env:TEMP "node-$NodeVer-win-x64.zip"
+            Download-Checked "https://nodejs.org/dist/$NodeVer/node-$NodeVer-win-x64.zip" $zip $NodeSha
             $tmp = Join-Path $env:TEMP 'node-extract'
             if (Test-Path $tmp) { Remove-Item $tmp -Recurse -Force }
             Expand-Archive $zip -DestinationPath $tmp -Force
@@ -417,11 +492,17 @@ if ($ai -eq 'gemini') {
 }
 
 # ---------------------------------------------------------------- 3. Windows-MCP
-$McpArgs = @('--directory', $McpDir, 'run', 'windows-mcp', 'serve', '--tools', $McpTools)
+$McpArgs = @('--directory', $McpDir, 'run', '--frozen', 'windows-mcp', 'serve', '--tools', $McpTools)
 Step 'Windows-MCP（CursorTouch，只開 13 個低風險工具）' {
     $gitExe = Join-Path $GitDir 'cmd\git.exe'
-    if (-not (Test-Path (Join-Path $McpDir '.git'))) { & $gitExe clone --depth 1 https://github.com/CursorTouch/Windows-MCP.git $McpDir; Check 'git clone windows-mcp' }
-    & $UvExe --directory $McpDir sync; Check 'uv sync windows-mcp'
+    if (-not (Test-Path (Join-Path $McpDir '.git'))) { & $gitExe init -q $McpDir; Check 'git init windows-mcp' }
+    $head = { (cmd /c "`"$gitExe`" -C `"$McpDir`" rev-parse HEAD 2>nul" | Out-String).Trim() }
+    if ((& $head) -ne $McpCommit) {                     # a new install, or an earlier one that took the newest version
+        & $gitExe -C $McpDir fetch --depth 1 https://github.com/CursorTouch/Windows-MCP.git $McpCommit; Check 'git fetch windows-mcp'
+        & $gitExe -C $McpDir checkout -q -f --detach $McpCommit; Check 'git checkout windows-mcp'
+        if ((& $head) -ne $McpCommit) { throw 'windows-mcp is not at the pinned commit' }
+    }
+    & $UvExe --directory $McpDir sync --frozen; Check 'uv sync windows-mcp'
 }
 if ($NeedClaude) {
     Step 'Windows-MCP 接到 Claude Code' {
@@ -726,8 +807,15 @@ if ($tg) {
     Result 'voice + video tools' ($LASTEXITCODE -eq 0) 'faster-whisper, imageio-ffmpeg'
 }
 
+$acl = Get-Acl '__ROOT__'
+$others = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) | ForEach-Object { $_.IdentityReference.Value } |
+    Where-Object { @([Security.Principal.WindowsIdentity]::GetCurrent().User.Value, 'S-1-5-18', 'S-1-5-32-544') -notcontains $_ } | Select-Object -Unique)
+if (Test-Path (Join-Path $agentDir 'perms-open')) { Warn 'folder permissions' '你選擇放回原本的權限（unlock-folder）' }
+else { Result 'folder permissions' ($acl.AreAccessRulesProtected -and -not $others.Count) ('only this account, SYSTEM, Administrators' + $(if ($others.Count) { '; also: ' + ($others -join ' ') })) }
+
 Section 'windows-mcp'
 git -C '__MCPDIR__' log -1 --oneline
+Result 'windows-mcp version' (((git -C '__MCPDIR__' rev-parse HEAD) -join '') -eq '__MCPCOMMIT__') '__MCPCOMMIT__'
 switch ($ai) {
     'claude' {
         $reg = (claude mcp list 2>&1 | Out-String); Write-Output $reg
@@ -867,7 +955,7 @@ $warns = @($results.Values | Where-Object { $_ -like 'WARN*' }).Count
 Write-Output ('TOTAL ' + $results.Count + ' checks, ' + $fails + ' failed' + $(if ($warns) { ', ' + $warns + ' warning(s)' } else { '' }))
 '@
 $map = @{ '__AI__' = $ai; '__NAME__' = $agentName; '__TG__' = $(if ($tg) { '$true' } else { '$false' }); '__AGENTDIR__' = $AgentDir
-    '__PY__' = $Py; '__MCPDIR__' = $McpDir; '__RULES__' = $RulesPath; '__ROOT__' = $Root; '__TASK__' = $TaskName
+    '__PY__' = $Py; '__MCPDIR__' = $McpDir; '__MCPCOMMIT__' = $McpCommit; '__RULES__' = $RulesPath; '__ROOT__' = $Root; '__TASK__' = $TaskName
     '__CLAUDE__' = $(if ($NeedClaude) { '$true' } else { '$false' }); '__REMOTE__' = $(if ($remote) { '$true' } else { '$false' }) }
 $VerifyPath = Join-Path $SetupDir 'verify.ps1'
 Write-Text $VerifyPath (Fill $verify $map) -Bom
