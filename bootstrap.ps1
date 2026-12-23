@@ -128,7 +128,8 @@ function Protect-Root {
     $keep = @($me, 'S-1-5-18', 'S-1-5-32-544')
     $sid = [Security.Principal.SecurityIdentifier]
     if (Test-Path -LiteralPath (Join-Path $AgentDir 'perms-open')) { Say '    你之前選擇放回原本的權限（unlock-folder），這次也不改' 'Yellow'; return }
-    if (-not (Test-Path -LiteralPath $Root)) { New-Item -ItemType Directory -Path $Root | Out-Null }
+    $new = -not (Test-Path -LiteralPath $Root)
+    if ($new) { New-Item -ItemType Directory -Path $Root | Out-Null }
     foreach ($p in $Root, $AgentDir, $CfgPath, $Tgterm, $PyDir, $Py, $Pyw, (Join-Path $AgentDir 'run-agent.ps1'), $ToolsDir, $McpDir) {
         if (-not (Test-Path -LiteralPath $p)) { continue }
         $owner = (Get-Acl -LiteralPath $p).GetOwner($sid).Value
@@ -140,18 +141,22 @@ function Protect-Root {
     $who = @($acl.GetAccessRules($true, $true, $sid) | ForEach-Object { $_.IdentityReference.Value } | Where-Object { $keep -notcontains $_ })
     if ($acl.AreAccessRulesProtected -and -not $who.Count) { Say '    已經是收緊的' 'DarkGray'; return }
     $raw = $null
-    if (Get-ChildItem -LiteralPath $Root -Force | Select-Object -First 1) {
+    if (-not $new) {
         $raw = Join-Path $env:TEMP ('agent-acl-' + [guid]::NewGuid().ToString('N') + '.txt')
         icacls.exe $Root /save $raw /T /C /L /Q | Out-Null
         if (-not (Test-Path -LiteralPath $raw)) { throw "原本的權限沒有存成功，所以沒有改 $Root" }
     }
     icacls.exe $Root /inheritance:r /grant:r "*${me}:(OI)(CI)F" '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' /Q | Out-Null
     Check "icacls $Root"
+    # entries written on the folder itself for somebody else are not inherited: take them out one by one
+    foreach ($other in ($who | Select-Object -Unique)) { icacls.exe $Root /remove "*$other" /Q | Out-Null }
+    $left = @((Get-Acl -LiteralPath $Root).GetAccessRules($true, $true, $sid) | Where-Object { $keep -notcontains $_.IdentityReference.Value })
     if ($raw) {
         $perms = Join-Path $AgentDir 'perm-backup'
         New-Item -ItemType Directory -Force -Path $perms | Out-Null
         Move-Item -LiteralPath $raw (Join-Path $perms 'acl-raw.tmp') -Force
     }
+    if ($left.Count) { throw "$Root 還有別的帳號能打開，權限沒有收成功" }
     Say "    $Root 只有你這個 Windows 帳號、系統和系統管理員能打開" 'Green'
 }
 function New-PairCode {
@@ -499,9 +504,10 @@ Step 'Windows-MCP（CursorTouch，只開 13 個低風險工具）' {
     $head = { (cmd /c "`"$gitExe`" -C `"$McpDir`" rev-parse HEAD 2>nul" | Out-String).Trim() }
     if ((& $head) -ne $McpCommit) {                     # a new install, or an earlier one that took the newest version
         & $gitExe -C $McpDir fetch --depth 1 https://github.com/CursorTouch/Windows-MCP.git $McpCommit; Check 'git fetch windows-mcp'
-        & $gitExe -C $McpDir checkout -q -f --detach $McpCommit; Check 'git checkout windows-mcp'
-        if ((& $head) -ne $McpCommit) { throw 'windows-mcp is not at the pinned commit' }
     }
+    # also when it is there already: puts back files that were changed since
+    & $gitExe -C $McpDir checkout -q -f --detach $McpCommit; Check 'git checkout windows-mcp'
+    if ((& $head) -ne $McpCommit) { throw 'windows-mcp is not at the pinned commit' }
     & $UvExe --directory $McpDir sync --frozen; Check 'uv sync windows-mcp'
 }
 if ($NeedClaude) {

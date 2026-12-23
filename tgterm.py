@@ -2968,6 +2968,12 @@ def lock_folder(ask=False):
         if backup:
             put_perms_back(root, backup)
         raise UpdateError("Windows 不讓改（%s），已放回原本的權限" % text[-200:])
+    for other in {s for s, _ in read_acl(root)[2]} - good:   # written on the folder itself for somebody else
+        _icacls(root, "/remove", "*" + other, "/Q")
+    if {s for s, _ in read_acl(root)[2]} - good:
+        if backup:
+            put_perms_back(root, backup)
+        raise UpdateError("%s 還有別的帳號能打開，拿不掉" % root)
     empty, foreign, failed, reset = ctypes.create_string_buffer(b"\x02\x00\x08\x00\x00\x00\x00\x00", 8), [], [], 0   # an ACL without entries
     sid = ctypes.c_void_p.from_buffer(buf)
     for p, _ in items:
@@ -4317,6 +4323,7 @@ def selftest_folder():
         own, far = os.path.join(BASE, "sub", "own.txt"), os.path.join(out, "far.txt")
         for p in (own, far):
             write_text(p, "x")
+        _icacls(root, "/grant", "*S-1-5-32-546:(OI)(CI)F", "/Q")                      # and one on the top folder itself
         _icacls(own, "/grant", "*S-1-5-11:M", "/Q")                                   # an entry of its own, not inherited
         subprocess.run(["cmd", "/c", "mklink", "/J", os.path.join(root, "link"), out], capture_output=True, creationflags=CREATE_NO_WINDOW)
         before = {p: read_acl(p) for p in (root, BASE, CFG, own, out, far)}
