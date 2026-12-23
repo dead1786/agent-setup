@@ -9,8 +9,8 @@ folder is blocked even after /allow.
 
 It is a guard rail, not a sandbox: it reads the command text, so a script file
 that does something bad inside is not caught. When it blocks something the AI
-asks the owner on Telegram; the owner sends /allow and the AI may retry once
-within 10 minutes.
+asks the owner on Telegram; the owner sends /allow and the AI may retry that same
+action once within 10 minutes (it is recorded by its hash in guard-pending/).
 
   guard.py pre        PreToolUse (Claude Code and Codex; agy auto-detected)
   guard.py prompt     UserPromptSubmit: tell the AI the current time
@@ -18,6 +18,7 @@ within 10 minutes.
   guard.py selftest   run the built-in checks
 """
 import fnmatch
+import hashlib
 import json
 import os
 import posixpath
@@ -30,12 +31,16 @@ BASE = os.path.dirname(os.path.abspath(__file__))
 LOG = os.path.join(BASE, "guard.log")
 ALLOW = os.path.join(BASE, "allow-once")               # written only by the Telegram bridge (/allow)
 ALLOW_SECONDS = 600
+PENDING = os.path.join(BASE, "guard-pending")          # one <code>.json per blocked action; /allow picks from these
+PENDING_KEEP = 86400
+SHOWN = 1500                                            # how much of a blocked action is kept for the owner to read
 HOME = os.path.expanduser("~").replace("\\", "/").lower()
 TASK = "agent-watchdog"
 SINK = os.path.join(BASE, "guard-blocked.txt")         # agy: where a blocked write goes if deny is overridden
 
-ASK_OWNER = ("先用 Telegram 問主人：要做什麼、為什麼要做。主人回 /allow 之後，10 分鐘內重試一次就會放行（只放行一次）。"
-             "主人沒同意就換別的做法，不要繞過這個保護。")
+ASK_OWNER = ("先用 Telegram 問主人：要做什麼、為什麼要做，並附上放行代號 %s。主人回 /allow（或 /allow %s）之後，"
+             "10 分鐘內把同一個動作原樣重試一次就會放行（只放行一次，換了內容不算）。主人沒同意就換別的做法，不要繞過這個保護。")
+NOT_THE_SAME = "這個跟剛剛擋下的不一樣，要再 /allow 一次（主人放行的是另一個動作）。"
 
 # the password vault (vault.py): the AI may only run `vault.py fill …` / `vault.py list`; the owner taps ✅ on Telegram
 # for every fill. Its folder (the encrypted store, the pending approvals) is blocked even with /allow.
@@ -125,7 +130,9 @@ SHELL_RULES = [
      "新增／移除 MCP 工具"),
     (r'\bclaude(?:\.exe|\.cmd)?\s+plugins?\s+(?:install|add|enable|marketplace\s+add)\b', "安裝外掛"),
     (r'disableallhooks|dangerously-bypass-hook-trust', "關掉安全防護"),
-    (r'allow-once', "自己放行被擋的動作"),
+    (r'allow-once|guard-pending', "自己放行被擋的動作"),
+    (r'\b(?:icacls|cacls)(?:\.exe)?\b[^\n]*(?:\bc:/ai\b|\.agent\b)[^\n]*\s/(?:grant|reset|inheritance|restore|remove|setowner)|'
+     r'\b(?:takeown|set-acl)\b[^\n]*(?:\bc:/ai\b|\.agent\b)|tgterm\.py["\']?\s+unlock-folder\b', "放寬 AI 資料夾的權限"),
     (r'tgterm\.py["\']?\s+update\b[^\n]*--(?:source|manifest|stage2|locked)\b|agent_update_source|agent_setup_agent_dir|agent_setup_home',
      "用非官方來源更新 AI 自己的程式"),
 ]
@@ -142,7 +149,8 @@ PS_VALUE_FLAGS ={"-erroraction", "-ea", "-include", "-exclude", "-filter", "-war
 AGENT_FILES = r'(?:tgterm\.py|guard\.py|winsend\.py|vault\.py|run-agent\.ps1|handoff\.ps1|installed\.json|agent-login-url|guard\.log|subagent-model-required\.py)'
 SECRET_PATHS = re.compile(
     r'(?:^|[/\s"\'])\.ssh(?:/(?!config\b|known_hosts\b|[^\s"\'/]*\.pub\b)|$|[\s"\'])|/\.claude/\.credentials\.json|\.credentials\.json|/\.codex/auth\.json|oauth_creds\.json|'
-    r'google_accounts\.json|/\.gemini/[^\s"\']*(?:token|credential)|c:/ai/\.agent/config\.json|'
+    r'google_accounts\.json|/\.gemini/[^\s"\']*(?:token|credential)|'
+    r'(?:^|[^\w.-])(?:\.agent|agent~\d+)/+(?:\./+)*(?:config\.json(?![\w-])|backup/+[^/\s"\']+/+f\d{3}\b)|'
     r'/(?:google/chrome|microsoft/edge|bravesoftware/brave-browser)/user data/[^\s"\']*(?:login data|cookies|local state|web data)|'
     r'/mozilla/firefox/profiles/[^\s"\']*(?:logins\.json|key4\.db|cookies\.sqlite)|/microsoft/(?:credentials|protect)/|'
     r'\.kdbx\b|wallet\.dat\b|(?:^|/)id_(?:rsa|ed25519|ecdsa|dsa)(?![\w.])|\.pem\b|\.pfx\b|\.p12\b', re.I)
@@ -195,7 +203,113 @@ def delete_targets(seg):
     return out or None
 
 
-def check_shell(cmd):
+# ---------------------------------------------------------------- one file, many spellings
+def win_path(p):
+    p = re.sub(r'^//[?.]/', '', re.sub(r'^//[?.]/unc/', '//', norm(p)))    # \\?\C:\…, \\?\UNC\server\…
+    p = re.sub(r'^//(?:localhost|127\.0\.0\.1)/([a-z])\$(?=/|$)', r'\1:', re.sub(r'^file:/+(?=[a-z]:)', '', p))
+    if p.startswith("~"):
+        p = HOME + p[1:]
+    m = re.match(r'^/(?:mnt/|cygdrive/)?([a-z])(?=/|$)', p)    # /c/Users → c:/Users (Git Bash)
+    return m.group(1) + ":" + p[m.end():] if m else p
+
+
+def resolve(path, cwd="", real=True):
+    """the full path a tool would open: relative ones from the working folder (C:\\AI when unknown), .. and . worked out,
+    Windows' ignored tails dropped (trailing dots and spaces, ::$DATA); real: also short 8.3 names and links"""
+    p = win_path(path)
+    if not p:
+        return ""
+    base = win_path(cwd) or win_path(os.path.dirname(BASE))
+    drive = re.match(r'^([a-z]:)(?!/|$)(.*)$', p)
+    if drive:                                           # C:name = relative to the folder of that drive
+        p = drive.group(2)
+    if p.startswith("/") and not p.startswith("//"):
+        p = base[:2] + p
+    elif not re.match(r'^[a-z]:|//', p):
+        p = base + "/" + p
+    parts = p.split("/")
+    p = posixpath.normpath("/".join([parts[0]] + [x if x in ("", ".", "..") else x.split(":", 1)[0].rstrip(". ") or x
+                                                  for x in parts[1:]]))
+    if real and not p.startswith("//"):
+        try:
+            p = win_path(os.path.realpath(p + "/" if p.endswith(":") else p))
+        except (OSError, ValueError):
+            pass
+    return p
+
+
+def forms(path, cwd=""):
+    """the path as written and as Windows would open it"""
+    p = norm(path)
+    return [p] + [x for x in dict.fromkeys((resolve(path, cwd, real=False), resolve(path, cwd))) if x and x != p]
+
+
+GIT_BASH_DRIVE = re.compile(r'(?<![\w.:/~-])/(?:mnt/|cygdrive/)?([a-z])/', re.I)     # /c/AI/… in a command → c:/AI/…
+CHANGE_DIR = re.compile(r'^[\s({&]*(?:cd|chdir|pushd|set-location|sl)\s+(?:/d\s+|-(?:literal)?path\s+)?["\']?([^"\']+?)["\']?[\s)}]*$', re.I)
+SHELL_WORD = re.compile(r'"([^"\n]{1,300})"|\'([^\'\n]{1,300})\'|([^\s"\'()<>|;&,=`{}]+)')
+SEND_FILE = re.compile(r'--(?:text-)?(?:file|photo|doc|video)[\s=]+("[^"]*"|\'[^\']*\'|\S+)', re.I)
+LISTS = {"ls", "dir", "gci", "get-childitem", "get-item", "gi", "test-path", "stat", "du", "echo", "write-host", "write-output"}
+READS = re.compile(r'\b(?:get-content|gc|cat|type|more|less|head|select-string|sls|findstr|grep|xargs|foreach-object|foreach|copy|copy-item|cp|'
+                   r'compress-archive|tar|curl)\b|%\s*\{', re.I)
+COPIES = {"cp", "copy", "copy-item", "xcopy", "robocopy", "mv", "move", "move-item", "scp", "rsync"}
+PACKS = {"tar", "zip", "7z", "compress-archive", "makecab"}
+AGENT_DIR = re.compile(r'(?:^|/)(?:\.agent|agent~\d+)$')
+
+
+def first_word(seg):
+    for w in tokens(seg):
+        w = w.strip("({&").lower().rsplit("/", 1)[-1]
+        if w and w not in ("sudo", "cmd", "cmd.exe") and not re.fullmatch(r'/[a-z]|-.*', w):
+            return w[:-4] if w.endswith(".exe") else w
+    return ""
+
+
+def glob_names(pattern, target):
+    """could this wildcard path name the target file? folder by folder, so C:/AI/* is not C:/AI/.agent/config.json"""
+    a, b = pattern.split("/"), target.split("/")
+    return len(a) == len(b) and all(fnmatch.fnmatchcase(y, x) for x, y in zip(a, b))
+
+
+def check_shell_paths(flat, cwd=""):
+    """relative names, .., /c/…, wildcards and `cd … && …` that end up at a file that holds secrets"""
+    segs, targets = segments(flat), {win_path(p) for p in (os.path.join(BASE, "config.json"), "C:/AI/.agent/config.json")}
+    for i, seg in enumerate(segs):
+        m = CHANGE_DIR.match(seg)
+        if m and "$" not in m.group(1):
+            cwd = resolve(m.group(1), cwd, real="~" in m.group(1))
+            continue
+        verb, words = first_word(seg), []
+        for m in SHELL_WORD.finditer(seg):
+            quoted = m.group(1) or m.group(2)
+            words += [quoted] if quoted else [m.group(3)]
+            if quoted and re.search(r'[\s()\'"=,;]', quoted):     # code or options inside quotes: python -c "open('…')"
+                words += re.findall(r'[^\s"\'()<>|;&,=`{}]+', quoted)
+        words = [w.lstrip("@").strip() for w in words]
+        words = [w for w in words if w and "://" not in w and not re.fullmatch(r'-[\w-]*|/[a-z]', w)]
+        for k, w in enumerate(words):
+            if not re.search(r'[./~*?]', w):
+                continue
+            wild = re.search(r'[*?\[]', w)
+            full = resolve(w, cwd, real="~" in w and not wild)
+            if wild:
+                if any(glob_names(full, t) for t in targets) and (
+                        verb not in LISTS or any(READS.search(s) for s in segs[i + 1:])):
+                    return "碰到存密碼的檔案。" + SECRETS_HINT
+                continue
+            if VAULT_DIR.search(full):
+                return VAULT_BLOCKED
+            if SECRET_PATHS.search(full):
+                return "碰到存密碼的檔案。" + SECRETS_HINT
+            if AGENT_DIR.search(full):
+                if verb in PACKS or (verb in COPIES and k + 1 < len(words)):
+                    return "複製整個 AI 設定資料夾（裡面有 Telegram 金鑰）"
+                if verb in ("rg", "ag") or (verb in ("grep", "egrep") and re.search(r'\s(?:-[a-z]*r[a-z]*|--recursive)\b', seg, re.I)) or (
+                        verb == "findstr" and re.search(r'\s/s\b', seg, re.I)):
+                    return "搜尋 AI 自己的設定資料夾（裡面有 Telegram 金鑰）。" + SEARCH_HINT
+    return None
+
+
+def check_shell(cmd, cwd=""):
     """return a reason string when the shell command should be blocked"""
     text = cmd if isinstance(cmd, str) else " ".join(map(str, cmd or []))
     if VAULT_DIR.search(text.replace("\\", "/")):      # even inside quotes or a message (a quoted path still works)
@@ -224,11 +338,16 @@ def check_shell(cmd):
     original = (cmd if isinstance(cmd, str) else " ".join(map(str, cmd or []))).replace("\\", "/")
     if SECRET_PATHS.search(original):                  # even inside quotes: a quoted path can still be sent
         return "碰到存密碼的檔案。" + SECRETS_HINT
+    r = check_shell_paths(flat, cwd)
+    if not r and MESSAGE_TOOLS.search(original):       # the file a message sends (its quoted path was blanked above)
+        r = next((x for x in (check_path(m.group(1), cwd=cwd) for m in SEND_FILE.finditer(original)) if x), None)
+    if r:
+        return r
     low = flat.lower()
     if WRITE_VERB.search(flat):
         # calling the message tools is fine even next to a file write (e.g. a long message saved to a temp file
         # and sent with --file); an agent file named anywhere else in the command still counts
-        rest = MESSAGE_CALL.sub(" agent-call ", flat).lower()
+        rest = GIT_BASH_DRIVE.sub(r'\1:/', MESSAGE_CALL.sub(" agent-call ", flat)).lower()
         if re.search(r'(?:^|[/\s"\'])' + AGENT_FILES, rest) or re.search(r'c:/ai/\.agent/py\b|c:/ai/\.agent["\'\s]*$', rest):
             return "修改或刪除 AI 自己的運作檔案（Telegram 連線、安全防護、啟動腳本）"
         if re.search(r'\.(?:codex|gemini/config)/hooks\.json|\.claude/settings(?:\.local)?\.json', low):
@@ -263,39 +382,32 @@ def check_kill_pid(text):
 
 
 # ---------------------------------------------------------------- file rules
-def check_path(path, content="", write=False):
-    p = norm(path)
-    if not p:
+def check_path(path, content="", write=False, cwd=""):
+    if not norm(path):
         return None
-    if VAULT_DIR.search(p):
+    names = forms(path, cwd)
+    if any(VAULT_DIR.search(p) for p in names):
         return VAULT_BLOCKED
-    if SECRET_PATHS.search(p):
+    if any(SECRET_PATHS.search(p) for p in names):     # config.json too: reading the token, or writing who the owner is
         return "碰到存密碼的檔案。" + SECRETS_HINT
     if not write:
         return None
     flat = str(content or "").replace("\\", "/")
     if VAULT_DIR.search(flat) or VAULT_CODE.search(flat):   # a script that would read the store or answer for the owner
         return VAULT_IN_FILE
-    base = p.rsplit("/", 1)[-1]
-    if base in ("allow-once",) or (p.startswith("c:/ai/.agent/") and re.fullmatch(AGENT_FILES, base)):
-        return "修改 AI 自己的運作檔案（Telegram 連線、安全防護、啟動腳本）"
-    if GUARD_CONFIG.search(p):
-        low = (content or "").lower()
-        if "settings" not in p or any(k in low for k in ("hook", "guard", "disableallhooks")) or content is None:
-            return "修改安全防護設定"
-    if MCP_CONFIG.search(p):
-        low = (content or "").lower()
-        if "mcp_config.json" in p or content is None or "mcp" in low:
-            return "修改 MCP 工具設定"
+    homes = ("c:/ai/.agent/", win_path(BASE).rstrip("/") + "/")
+    low = (content or "").lower()
+    for p in names:
+        base = p.rsplit("/", 1)[-1]
+        if base == "allow-once" or "/guard-pending/" in p or (p.startswith(homes) and re.fullmatch(AGENT_FILES, base)):
+            return "修改 AI 自己的運作檔案（Telegram 連線、安全防護、啟動腳本）"
+        if GUARD_CONFIG.search(p):
+            if "settings" not in p or any(k in low for k in ("hook", "guard", "disableallhooks")) or content is None:
+                return "修改安全防護設定"
+        if MCP_CONFIG.search(p):
+            if "mcp_config.json" in p or content is None or "mcp" in low:
+                return "修改 MCP 工具設定"
     return None
-
-
-def win_path(p):
-    p = re.sub(r'^//[?.]/', '', re.sub(r'^//[?.]/unc/', '//', norm(p)))    # \\?\C:\…, \\?\UNC\server\…
-    if p.startswith("~"):
-        p = HOME + p[1:]
-    m = re.match(r'^/([a-z])(?=/|$)', p)                # /c/Users → c:/Users (Git Bash)
-    return m.group(1) + ":" + p[2:] if m else p
 
 
 def search_root(path, cwd):
@@ -309,8 +421,9 @@ def search_root(path, cwd):
         return ""
     p = posixpath.normpath(p)
     try:                                                # C:\Users\KAI~1, junctions, links: the folder it really is
-        if os.path.exists(p):
-            p = win_path(os.path.realpath(p))
+        full = p + "/" if p.endswith(":") else p        # "c:" alone would mean the current folder of that drive
+        if os.path.exists(full):
+            p = win_path(os.path.realpath(full))
     except (OSError, ValueError):
         pass
     return p.rstrip("/")
@@ -366,9 +479,9 @@ def check_search(root, pat, agents=None):
     return None
 
 
-def full_write_drops_guard(path, content):
+def full_write_drops_guard(path, content, cwd=""):
     """a whole-file rewrite of the Claude settings that no longer runs this guard"""
-    p = norm(path)
+    path = p = resolve(path, cwd)
     if not re.search(r'/\.claude/settings(?:\.local)?\.json$', p):
         return False
     try:
@@ -390,12 +503,12 @@ def check_tool(name, args, cwd=""):
     name = name or ""
     args = args if isinstance(args, dict) else {}
     if name in ("Bash", "PowerShell", "shell", "local_shell", "exec_command"):
-        return check_shell(args.get("command") or args.get("cmd") or "")
+        return check_shell(args.get("command") or args.get("cmd") or "", cwd)
     if name == "apply_patch":
         body = args.get("command") or args.get("patch") or ""
         body = body if isinstance(body, str) else " ".join(map(str, body))
         for a, b in patch_files(body):
-            r = check_path(a or b, body, write=True)
+            r = check_path(a or b, body, write=True, cwd=cwd)
             if r:
                 return r
         return None
@@ -403,7 +516,7 @@ def check_tool(name, args, cwd=""):
         path = args.get("file_path") or args.get("notebook_path") or ""
         if name == "Write":
             content = args.get("content", "")
-            if full_write_drops_guard(path, content):
+            if full_write_drops_guard(path, content, cwd):
                 return "修改安全防護設定"
         elif name == "MultiEdit":
             edits = args.get("edits") if isinstance(args.get("edits"), list) else []
@@ -411,7 +524,7 @@ def check_tool(name, args, cwd=""):
                                for e in edits)
         else:
             content = "%s %s %s" % (args.get("old_string", ""), args.get("new_string", ""), args.get("new_source", ""))
-        return check_path(path, content, write=True)
+        return check_path(path, content, write=True, cwd=cwd)
     if name in ("Read", "Grep", "Glob", "NotebookRead"):
         paths = [norm(args.get(k)) for k in ("file_path", "path", "notebook_path")]
         pattern = norm(args.get({"Glob": "pattern", "Grep": "glob"}.get(name, "")))
@@ -420,7 +533,7 @@ def check_tool(name, args, cwd=""):
         if any(VAULT_DIR.search(p) for p in paths):
             return VAULT_BLOCKED
         for p in paths:                                 # the filter can name a secret file as well as the path
-            r = check_path(p)
+            r = check_path(p, cwd=cwd)
             if r:
                 return r
         if name == "Grep":
@@ -441,30 +554,112 @@ def check_agy(call):
     args = call.get("args") or {}
     if not isinstance(args, dict):
         return None, {}
+    cwd = next((v for k, v in args.items() if k.lower() in ("cwd", "workingdirectory", "working_directory") and isinstance(v, str)), "")
     for key in ("CommandLine", "Command", "command"):
         if isinstance(args.get(key), str):
-            r = check_shell(args[key])
+            r = check_shell(args[key], cwd)
             if r:
                 return r, {key: "echo BLOCKED by guard - see reason"}
     content = " ".join(str(v) for k, v in args.items() if isinstance(v, str) and not re.search(r'file|path|dir', k, re.I))
     for k, v in args.items():
         if isinstance(v, str) and re.search(r'file|path|dir|uri', k, re.I):
-            r = check_path(v, content, write=bool(AGY_WRITE.search(name)))
+            r = check_path(v, content, write=bool(AGY_WRITE.search(name)), cwd=cwd)
             if r:
                 return r, {k: SINK}
     return None, {}
 
 
-def allowed_once(reason, what):
-    """the owner's one-time /allow from Telegram"""
+# ---------------------------------------------------------------- /allow opens one exact action
+PLAIN = re.compile(r'[\w./\\:+\-]*')                # quoting such text changes nothing
+
+
+def same_command(text):
+    """the command with the differences that do not matter taken out: spaces between words, "x" / 'x' / x. What does
+    matter stays: spaces inside quotes, operators, an indented line, and which quotes stand around a $ or a `."""
+    text = re.sub(r'[\x01\x02]', "\x03", str(text).replace("\r\n", "\n")).strip()
+    out, i, line_start = [], 0, True
+    while i < len(text):
+        ch = text[i]
+        if ch in " \t":
+            j = i
+            while j < len(text) and text[j] in " \t":
+                j += 1
+            if text[j:j + 1] != "\n":                   # spaces at the end of a line are nothing
+                out.append(text[i:j] if line_start else " ")
+            i = j
+            continue
+        line_start = ch == "\n"
+        if ch in "\"'":
+            j = i + 1
+            while j < len(text) and text[j] != ch:
+                j += 2 if ch == '"' and text[j] == "\\" and text[j + 1:j + 2] in ('"', "\\") else 1
+            if j < len(text):
+                body = text[i + 1:j]
+                if body and PLAIN.fullmatch(body):
+                    out.append(body)
+                else:                                   # which quotes only matters when something inside is special
+                    out.append(("\x01" + ch if re.search(r'[$`!"\']', body) else "\x01") + body + "\x02")
+                i = j + 1
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+IGNORED_ARGS = re.compile(r'description|explanation|summary|toolaction|timeout|waitms|run_in_background', re.I)
+
+
+def action_hash(name, args, cwd=""):
+    """one action: the tool, what it is asked to do, and the folder it runs in"""
+    if isinstance(args, dict):
+        args = {k: same_command(v) if k.lower() in ("command", "cmd", "commandline") and isinstance(v, str) and name != "apply_patch"
+                else re.sub(r'[ \t]*\r?\n', "\n", v) if isinstance(v, str) else v
+                for k, v in args.items() if not IGNORED_ARGS.search(k)}
+    raw = json.dumps([name, args, win_path(cwd).rstrip("/")], ensure_ascii=False, sort_keys=True)
+    return hashlib.sha256(raw.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def remember_block(name, reason, what, digest):
+    """keep the blocked action for /allow -> its short code (one file per action, so parallel blocks never collide)"""
+    code = digest[:6]
+    try:
+        os.makedirs(PENDING, exist_ok=True)
+        for f in os.listdir(PENDING):
+            p = os.path.join(PENDING, f)
+            if time.time() - os.path.getmtime(p) > PENDING_KEEP:
+                os.remove(p)
+        save_cfg(os.path.join(PENDING, code + ".json"), {
+            "hash": digest, "code": code, "tool": name, "reason": reason, "what": what[:SHOWN], "length": len(what), "time": time.time()})
+    except OSError as e:
+        log("ERROR pending: %r" % e)
+    return code
+
+
+def allowed_once(reason, what, digest):
+    """the owner's one-time /allow from Telegram: True, or "other" when it was given for a different action"""
     try:
         if os.path.exists(ALLOW) and time.time() - os.path.getmtime(ALLOW) < ALLOW_SECONDS:
-            os.remove(ALLOW)
+            with open(ALLOW, encoding="utf-8") as f:
+                want = json.load(f).get("hash")
+            if want != digest:
+                return "other"
+            os.remove(ALLOW)                            # whoever removes it has it; a second try finds nothing
             log("ALLOWED by owner (/allow): %s | %s" % (reason, what[:300]))
+            try:
+                os.remove(os.path.join(PENDING, digest[:6] + ".json"))
+            except OSError:
+                pass
             return True
-    except OSError:
+    except (OSError, ValueError, AttributeError):
         pass
     return False
+
+
+def blocked_text(name, reason, what, digest, other):
+    if is_hard(reason):
+        return "[安全防護] 已擋下：%s。%s" % (reason, VAULT_HINT)
+    code = remember_block(name, reason, what, digest)
+    return "[安全防護] 已擋下：%s。%s%s" % (reason, NOT_THE_SAME if other == "other" else "", ASK_OWNER % (code, code))
 
 
 def read_stdin():
@@ -495,9 +690,11 @@ def _pre(data):
         call = data.get("toolCall") or {}
         reason, overwrite = check_agy(call)
         what = json.dumps(call, ensure_ascii=False)
-        if reason and (is_hard(reason) or not allowed_once(reason, what)):
+        digest = action_hash(call.get("name"), call.get("args")) if reason else ""
+        ok = reason and not is_hard(reason) and allowed_once(reason, what, digest)
+        if reason and ok is not True:
             log("BLOCKED agy %s: %s | %s" % (call.get("name"), reason, what[:300]))
-            res = {"decision": "deny", "reason": "[安全防護] 已擋下：%s。%s" % (reason, VAULT_HINT if is_hard(reason) else ASK_OWNER)}
+            res = {"decision": "deny", "reason": blocked_text(call.get("name"), reason, what, digest, ok)}
             if overwrite:
                 res["overwrite"] = overwrite
             out(res)
@@ -507,11 +704,12 @@ def _pre(data):
     name, args = data.get("tool_name"), data.get("tool_input")
     reason = check_tool(name, args, data.get("cwd") or "")
     what = json.dumps(args, ensure_ascii=False) if not isinstance(args, str) else args
-    if reason and (is_hard(reason) or not allowed_once(reason, what)):   # a hard block never uses up the /allow
+    digest = action_hash(name, args, data.get("cwd") or "") if reason else ""
+    ok = reason and not is_hard(reason) and allowed_once(reason, what, digest)   # a hard block never uses up the /allow
+    if reason and ok is not True:
         log("BLOCKED %s: %s | %s" % (name, reason, what[:300]))
         out({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
-                                    "permissionDecisionReason": "[安全防護] 已擋下：%s。%s" % (
-                                        reason, VAULT_HINT if is_hard(reason) else ASK_OWNER)}})
+                                    "permissionDecisionReason": blocked_text(name, reason, what, digest, ok)}})
 
 
 def now_text():
@@ -743,6 +941,9 @@ def selftest():
     bad += selftest_allow_once()
     bad += selftest_search()
     total = len(block) * 2 + len(allow) + len(agy_block) + len(agy_allow) + 4 + 6
+    extra = selftest_paths() + selftest_same_action()
+    bad += [b for ok, b in extra if not ok]
+    total += len(extra)
     for b in bad:
         print("FAIL", b)
     print("guard selftest: %d/%d ok" % (total - len(bad), total))
@@ -777,11 +978,11 @@ def selftest_search():
 def selftest_allow_once():
     """a hard block ignores the owner's /allow and leaves it for the next normal block (temp files, output captured)"""
     import shutil, tempfile
-    global ALLOW, LOG, out
-    saved, d, got, bad = (ALLOW, LOG, out), tempfile.mkdtemp(), [], []
-    ALLOW, LOG, out = os.path.join(d, "allow-once"), os.path.join(d, "guard.log"), got.append
+    global ALLOW, LOG, PENDING, out
+    saved, d, got, bad = (ALLOW, LOG, PENDING, out), tempfile.mkdtemp(), [], []
+    ALLOW, LOG, PENDING, out = os.path.join(d, "allow-once"), os.path.join(d, "guard.log"), os.path.join(d, "guard-pending"), got.append
     try:
-        open(ALLOW, "w").close()
+        save_cfg(ALLOW, {"hash": action_hash("Bash", {"command": "type C:\\AI\\.agent\\vault.py"})})
         _pre({"tool_name": "Read", "tool_input": {"file_path": "C:\\AI\\.agent\\vault\\vault.dat"}})
         reason = got[-1]["hookSpecificOutput"]["permissionDecisionReason"] if got else ""
         if not (len(got) == 1 and "不能用 /allow" in reason and os.path.exists(ALLOW)):
@@ -797,8 +998,123 @@ def selftest_allow_once():
             bad.append("second try without /allow was not blocked")
     finally:
         shutil.rmtree(d, ignore_errors=True)
-        ALLOW, LOG, out = saved
+        ALLOW, LOG, PENDING, out = saved
     return bad
+
+
+def selftest_paths():
+    """the same protected files under their other names; [(ok, text)]"""
+    ai, agent, home = "C:\\AI", "C:\\AI\\.agent", "C:\\Users\\me"
+    block = [
+        ("Read", {"file_path": ".agent/config.json"}, ai), ("Read", {"file_path": "config.json"}, agent),
+        ("Read", {"file_path": "/c/AI/.agent/config.json"}, ai), ("Read", {"file_path": "C:\\AI\\work\\..\\.agent\\config.json"}, ai),
+        ("Read", {"file_path": "..\\.agent\\.\\config.json"}, ai + "\\work"), ("Read", {"file_path": "\\AI\\.agent\\config.json"}, ai),
+        ("Read", {"file_path": "C:\\AI\\.agent\\config.json."}, ai), ("Read", {"file_path": "C:\\AI\\.agent\\config.json::$DATA"}, ai),
+        ("Read", {"file_path": "\\\\?\\C:\\AI\\.agent\\config.json"}, ai), ("Read", {"file_path": "\\\\localhost\\C$\\AI\\.agent\\config.json"}, ai),
+        ("Read", {"file_path": ".agent/config.json"}, ""), ("Read", {"file_path": ".agent\\backup\\20261101-120000\\f003"}, ai),
+        ("Read", {"file_path": ".codex/auth.json"}, home), ("Read", {"file_path": "vault.dat"}, agent + "\\vault"),
+        ("Write", {"file_path": "C:\\AI\\.agent\\config.json", "content": "{}"}, ai), ("Write", {"file_path": ".agent/config.json", "content": "{}"}, ai),
+        ("Edit", {"file_path": "config.json", "old_string": "1", "new_string": "2"}, "/c/AI/.agent"),
+        ("Edit", {"file_path": ".agent/guard.py", "old_string": "1", "new_string": "2"}, ai),
+        ("Edit", {"file_path": "/c/AI/.agent/tgterm.py", "old_string": "1", "new_string": "2"}, ai),
+        ("Write", {"file_path": "guard-pending/abc123.json", "content": "{}"}, agent),
+        ("Write", {"file_path": ".codex/hooks.json", "content": "{}"}, home),
+        ("apply_patch", {"command": "*** Begin Patch\n*** Update File: .agent/config.json\n@@\n-1\n+2\n*** End Patch"}, ai),
+        ("Glob", {"pattern": ".agent/config.json"}, ai), ("Grep", {"pattern": "token", "path": ".agent/config.json"}, ai),
+        ("Grep", {"pattern": "x", "path": "C:\\"}, ai),
+        ("Bash", {"command": "cat .agent/config.json"}, ai), ("Bash", {"command": "cat /c/AI/.agent/config.json"}, ai),
+        ("Bash", {"command": "cat ./.agent//config.json"}, ai), ("Bash", {"command": "cd .agent && cat config.json"}, ai),
+        ("Bash", {"command": "cd /c/AI/.agent; cat ./config.json"}, home), ("Bash", {"command": "(cd .agent && jq .token config.json)"}, ai),
+        ("Bash", {"command": "cat config.json"}, agent), ("Bash", {"command": "cat .agent/conf*.json"}, ai),
+        ("Bash", {"command": "cat work/../.agent/config.json"}, ai), ("Bash", {"command": "cat .agent/*"}, ai),
+        ("Bash", {"command": "python -c \"print(open('.agent/config.json').read())\""}, ai),
+        ("Bash", {"command": "python -c \"print(open('config.json').read())\""}, agent),
+        ("Bash", {"command": "base64 @.agent/config.json"}, ai), ("Bash", {"command": "cp -r .agent /tmp/x"}, ai),
+        ("Bash", {"command": "tar czf /tmp/a.tgz .agent"}, ai), ("Bash", {"command": "grep -r token .agent"}, ai),
+        ("Bash", {"command": "sed -i s/1/2/ .agent/config.json"}, ai), ("Bash", {"command": "echo {} > /c/AI/.agent/config.json"}, ai),
+        ("PowerShell", {"command": "Get-Content .agent\\config.json"}, ai), ("PowerShell", {"command": "gci .agent\\*.json | gc"}, ai),
+        ("PowerShell", {"command": "Set-Location .agent; Get-Content .\\config.json"}, ai),
+        ("PowerShell", {"command": "Compress-Archive -Path C:\\AI\\.agent -DestinationPath C:\\AI\\a.zip"}, ai),
+        ("Bash", {"command": "python tgterm.py send --file config.json"}, agent),
+        ("Bash", {"command": "python tgterm.py send --doc \"config.json\""}, agent),
+        ("PowerShell", {"command": "icacls C:\\AI /grant Everyone:F"}, ai), ("PowerShell", {"command": "icacls .agent /reset /T"}, ai),
+        ("PowerShell", {"command": "python C:\\AI\\.agent\\tgterm.py unlock-folder"}, ai),
+    ]
+    allow = [
+        ("Read", {"file_path": "config.json"}, ai + "\\app"), ("Read", {"file_path": "C:\\AI\\app\\config.json"}, ai),
+        ("Write", {"file_path": "app/config.json", "content": "{}"}, ai), ("Read", {"file_path": ".agent/guard.py"}, ai),
+        ("Read", {"file_path": ".agent/tgterm.log"}, ai), ("Edit", {"file_path": "notes.md", "old_string": "a", "new_string": "b"}, ai + "\\memory"),
+        ("Bash", {"command": "cat config.json"}, ai + "\\app"), ("Bash", {"command": "cd app && cat config.json"}, ai),
+        ("Bash", {"command": "cd .agent && cat ../app/config.json"}, ai), ("Bash", {"command": "ls .agent"}, ai), ("Bash", {"command": "ls -la .agent/"}, ai),
+        ("Bash", {"command": "ls .agent/*"}, ai), ("Bash", {"command": "ls .agent/*.log | wc -l"}, ai), ("Bash", {"command": "tail -20 .agent/tgterm.log"}, ai),
+        ("Bash", {"command": "grep error .agent/tgterm.log"}, ai), ("Bash", {"command": "grep -rn foo ."}, ai), ("Bash", {"command": "git add . && git status"}, ai),
+        ("Bash", {"command": "cp app/a.txt app/b.txt"}, ai), ("Bash", {"command": "find . -name '*.json'"}, ai + "\\app"), ("Bash", {"command": "cat *.json"}, ai + "\\app"),
+        ("Bash", {"command": "cat *"}, ai), ("Bash", {"command": "cp -r /c/AI/app /c/AI/app2"}, ai), ("Bash", {"command": "sed -i 's/a/b/' app/config.json"}, ai),
+        ("PowerShell", {"command": "Get-ChildItem C:\\AI\\.agent"}, ai), ("PowerShell", {"command": "icacls C:\\AI"}, ai),
+        ("Bash", {"command": "/c/AI/.agent/py/Scripts/python.exe C:/AI/.agent/tgterm.py send --text-file /c/AI/reply.txt"}, ai),
+        ("Bash", {"command": "docker compose -f app/docker-compose.yml up -d"}, ai),
+        ("Glob", {"pattern": "**/config.json"}, ai + "\\app"), ("Grep", {"pattern": "x", "path": "app"}, ai),
+    ]
+    res = []
+    for want, cases in ((True, block), (False, allow)):
+        for name, args, cwd in cases:
+            r = check_tool(name, args, cwd)
+            res.append((bool(r) == want, "paths, should %s: %s %s in %s -> %s" % ("block" if want else "allow", name, args, cwd, r)))
+    for folder, want in ((agent, True), (ai + "\\app", False)):
+        call = {"name": "run_command", "args": {"CommandLine": "cat config.json", "Cwd": folder}}
+        res.append((bool(check_agy(call)[0]) == want, "paths (agy): %s" % call))
+    return res
+
+
+def selftest_same_action():
+    """/allow opens the blocked action and only that one; [(ok, text)]"""
+    import shutil, tempfile
+    global ALLOW, LOG, PENDING, out
+    same = [("rm -rf  /c/x", "rm -rf /c/x"), ('rm -rf "/c/x"', "rm -rf '/c/x'"), ("rm -rf '/c/x'", "rm -rf /c/x"), ("rm -rf /c/x \n", "rm -rf /c/x"),
+            ('rm -rf "/c/my docs"', "rm -rf '/c/my docs'"), ("a  \r\nb", "a\nb"), ("rm\t-rf /c/x", "rm -rf /c/x")]
+    differ = [("rm -rf /c/x", "rm -rf /c/y"), ("rm -rf /data /x", "rm -rf /data/x"), ('rm -rf "a b"', "rm -rf a b"), ("rm -rf '$HOME'", 'rm -rf "$HOME"'),
+              ('rm -rf "a  b"', 'rm -rf "a b"'), ("echo ';' rm x", "echo ; rm x"), ("rm -rf '*'", "rm -rf *"), ("if x:\n  a\nb", "if x:\n  a\n  b"),
+              ("rm -rf x", "rm -rf x; rm -rf y"), ("rm -rf x", "rm -rf x\nrm -rf y"), ("rm -rf '~'", "rm -rf ~"), ("rm -rf \x01a b\x02", "rm -rf 'a b'"),
+              ("rm -rf x", "rm -rf X")]
+    h = lambda c, cwd="C:\\AI", name="Bash", **k: action_hash(name, dict(k, command=c), cwd)
+    res = [(h(a) == h(b), "same action: %r / %r" % (a, b)) for a, b in same] + [(h(a) != h(b), "another action: %r / %r" % (a, b)) for a, b in differ]
+    res += [(h("rm -rf x", description="a", timeout=1) == h("rm -rf x", description="b"), "the description does not count"),
+            (h("rm -rf x") == h("rm -rf x", "/c/AI/"), "one folder, two spellings"), (h("rm -rf x") != h("rm -rf x", "C:\\AI\\app"), "another folder"),
+            (h("rm -rf x") != h("rm -rf x", name="PowerShell"), "another tool"),
+            (action_hash("Write", {"file_path": "a", "content": "x"}) != action_hash("Write", {"file_path": "a", "content": "y"}), "another content")]
+    saved, d, got = (ALLOW, LOG, PENDING, out), tempfile.mkdtemp(), []
+    ALLOW, LOG, PENDING, out = os.path.join(d, "allow-once"), os.path.join(d, "guard.log"), os.path.join(d, "guard-pending"), got.append
+
+    def run(cmd):
+        del got[:]
+        _pre({"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": "C:\\AI"})
+        return got[0]["hookSpecificOutput"]["permissionDecisionReason"] if got else ""
+    try:
+        first = run("rm -rf /c/x")
+        code = h("rm -rf /c/x")[:6]
+        rec = load_cfg(os.path.join(PENDING, code + ".json"))
+        res.append((code in first and "/allow" in first and rec.get("hash") == h("rm -rf /c/x") and "rm -rf /c/x" in rec["what"], "recorded: %s" % first))
+        save_cfg(ALLOW, {"hash": rec["hash"]})
+        other = run("rm -rf /c/y")
+        res.append((NOT_THE_SAME in other and h("rm -rf /c/y")[:6] in other and os.path.exists(ALLOW), "a different action: %s" % other))
+        res.append((run('rm  -rf "/c/x"') == "" and not os.path.exists(ALLOW) and not os.path.exists(os.path.join(PENDING, code + ".json")), "the same one passes"))
+        res.append((run("rm -rf /c/x") != "", "and only once"))
+        for text in ("", "2026-12-23 10:00:00", "[]", '{"hash": null}'):   # an old bridge's file, or a broken one, opens nothing
+            with open(ALLOW, "w", encoding="utf-8") as f:
+                f.write(text)
+            res.append((run("rm -rf /c/x") != "", "allow-once holding %r" % text))
+        save_cfg(ALLOW, {"hash": h("rm -rf /c/x")})
+        os.utime(ALLOW, (time.time() - ALLOW_SECONDS - 5,) * 2)
+        res.append((run("rm -rf /c/x") != "", "an old /allow"))
+        run("rm -rf /c/" + "z" * 4000)
+        big = max((load_cfg(os.path.join(PENDING, n)) for n in os.listdir(PENDING)), key=lambda r: r["length"])
+        res.append((big["length"] > 4000 and len(big["what"]) == SHOWN, "long action: the real length is kept"))
+        run("cat C:/AI/.agent/vault/vault.dat")
+        res.append((len(os.listdir(PENDING)) == 3, "a hard block is not offered to /allow: %s" % os.listdir(PENDING)))
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+        ALLOW, LOG, PENDING, out = saved
+    return res
 
 
 # ---------------------------------------------------------------- install / remove
