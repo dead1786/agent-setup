@@ -44,6 +44,9 @@ function Remove-Ours($key, $p) {
     if (-not (Test-Path -LiteralPath $p)) { return }
     if (Was-Absent $key) { Remove-Path $p } else { $script:Kept += $p }
 }
+function Remove-OwnData($key, $p) {                     # sign-in, conversations, settings: only when the owner typed DELETE
+    if ($dropData) { Remove-Ours $key $p } elseif (Test-Path -LiteralPath $p) { $script:Kept += $p }
+}
 function Remove-IfEmpty($p) {
     if ((Test-Path -LiteralPath $p) -and -not (Get-ChildItem -LiteralPath $p -Force | Select-Object -First 1)) { Remove-Path $p }
 }
@@ -75,14 +78,24 @@ if ((Read-Host '確定要移除嗎？輸入 YES 開始（其他任何字＝取�
 $keepMemory = (Test-Path (Join-Path $Root 'memory')) -and ((Read-Host '要先把 AI 的記憶備份到桌面嗎？ [Y/n]') -notmatch '^\s*[nN]')
 $dropPrograms = $ours.Count -and ((Read-Host '也移除上面列的「安裝時才裝的」程式嗎？（你原本就有的不會動） [Y/n]') -notmatch '^\s*[nN]')
 $drop = @{}; if ($dropPrograms) { $ours | ForEach-Object { $drop[$_] = $true } }
+# sign-in, conversations and settings are never part of "the program": they go only when the owner types it, Enter keeps them
+$ownData = @(@(@('claude', '.claude'), @('codex', '.codex'), @('agy', '.gemini\antigravity-cli')) | Where-Object {
+    $drop[$_[0]] -and (Was-Absent $(if ($_[0] -eq 'agy') { 'gemini' } else { $_[0] })) -and (Test-Path -LiteralPath (Join-Path $HOME $_[1])) } | ForEach-Object { Join-Path $HOME $_[1] })
+$dropData = $false
+if ($ownData.Count) {
+    Say '這些資料夾裡有你的登入、對話紀錄，還有你後來自己加的設定：' 'Yellow'
+    $ownData | ForEach-Object { Say ('  ' + $_) 'Gray' }
+    $dropData = (Read-Host '直接按 Enter＝保留。要連登入、對話、設定一起刪掉（救不回來），請輸入 DELETE') -ceq 'DELETE'
+    Say $(if ($dropData) { '  → 會一起刪掉' } else { '  → 保留' }) 'Gray'
+}
 
 # 1. stop everything that would reopen or lock files (the task only if it is the one this installer made)
 $taskXml = cmd /c "schtasks /Query /TN agent-watchdog /XML 2>nul" | Out-String
 if ($taskXml -match 'tgterm\.py') { cmd /c "schtasks /Delete /TN agent-watchdog /F >nul 2>&1" }
 # C:\AI was the user's own folder, or nobody can tell: touch only what we put in it
 $rootPre = -not (Was-Absent 'root')
-# the folders with the owner's own settings, conversations and sign-in: gone only with the program, and only if we made them
-$wipeClaude = $drop.claude -and (Was-Absent 'claude'); $wipeCodex = $drop.codex -and (Was-Absent 'codex')
+# the folders with the owner's own settings, conversations and sign-in: gone only if the owner typed it, and only if we made them
+$wipeClaude = $dropData -and $drop.claude -and (Was-Absent 'claude'); $wipeCodex = $dropData -and $drop.codex -and (Was-Absent 'codex')
 $ownDirs = if ($rootPre) { @((Join-Path $AgentDir '*'), (Join-Path $Root 'tools\windows-mcp\*')) } else { @('C:\AI\*') }
 if ((Test-Path $Py) -and (Test-Path $Tgterm)) { & $Py $Tgterm close-window 2>$null | Out-Null; Start-Sleep -Seconds 2 }
 $all = @(Get-CimInstance Win32_Process)
@@ -158,16 +171,16 @@ Say '安裝時改過的設定已還原。' 'Green'
 if ($drop.codex) {
     $npm = if (Test-Path (Join-Path $NodeDir 'npm.cmd')) { Join-Path $NodeDir 'npm.cmd' } else { 'npm' }
     cmd /c "`"$npm`" uninstall -g @openai/codex >nul 2>&1"
-    Remove-Ours 'codex' (Join-Path $HOME '.codex')
+    Remove-OwnData 'codex' (Join-Path $HOME '.codex')
 }
 if ($drop.agy) {
     if (Get-Command winget -ErrorAction SilentlyContinue) { cmd /c "winget uninstall --id Google.AntigravityCLI -e --disable-interactivity >nul 2>&1" }
-    Remove-Ours 'gemini' (Join-Path $HOME '.gemini\antigravity-cli')
+    Remove-OwnData 'gemini' (Join-Path $HOME '.gemini\antigravity-cli')
 }
 if ($drop.claude) {
     foreach ($x in (Join-Path $LocalBin 'claude.exe'), (Join-Path $HOME '.local\share\claude')) { Remove-Path $x }
-    Remove-Ours 'claude' $ClaudeDir
-    Remove-Ours 'claude_json' (Join-Path $HOME '.claude.json')
+    Remove-OwnData 'claude' $ClaudeDir
+    Remove-OwnData 'claude_json' (Join-Path $HOME '.claude.json')
     Remove-Path (Join-Path $HOME '.claude.json.bak-agent-setup')
 }
 if ($drop.node) { Remove-Path $NodeDir }

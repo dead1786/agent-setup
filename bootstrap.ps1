@@ -71,7 +71,8 @@ $NodeVer   = 'v22.24.0'
 $NodeSha   = '4263b6f719b291ceec663d4416100e745429f3981e76eb97d362409e635e3366'
 $Skills = @('winsend', 'memory-rag', 'winject', 'alarm-system', 'watchdog-alert')
 $script:PathAdded = @()
-$RootPreexisted = (Test-Path $Root) -and -not (Test-Path (Join-Path $Root '.agent'))   # the user's own C:\AI
+$RootExisted = Test-Path -LiteralPath $Root      # any C:\AI at all, looked at before Protect-Root below creates it
+$RootPreexisted = $RootExisted -and -not (Test-Path (Join-Path $Root '.agent'))   # the user's own C:\AI
 $script:McpPre = $false
 $McpTools  = 'Screenshot,Snapshot,DisplayInventory,ControlStatus,WaitFor,Wait,Clipboard,Click,Type,Scroll,Move,Shortcut,App'
 $Utf8      = New-Object Text.UTF8Encoding $false
@@ -333,14 +334,15 @@ $NeedClaude = ($remote -or $ai -eq 'claude')
 # what was on this computer before the first install. The uninstaller deletes a whole folder only when this says it was not
 # there (false); true, or no record, keeps it. Written once, after the questions and before anything below creates these
 # folders, and kept by later runs. An earlier run without this record may have made them itself, but nobody can tell any
-# more: then they count as the owner's (unknown = true)
+# more: then they count as the owner's (unknown = true). A record with nothing else of an install beside it is left over from
+# a removal that could not delete everything: the owner may have put files there since, so it is written again
 $PreFile = Join-Path $AgentDir 'preexisting.json'
 $PreHome = Read-JsonObject $PreFile
-if (-not $PreHome) {
-    $unknown = [bool]($prev -or $prevCfg -or (Test-Path (Join-Path $AgentDir 'installed.json')) -or (Test-Path $Tgterm))
+$unknown = [bool]($prev -or $prevCfg -or (Test-Path (Join-Path $AgentDir 'installed.json')) -or (Test-Path $Tgterm))
+if (-not $PreHome -or -not $unknown) {
     $was = { param([string[]]$paths) [bool]($unknown -or @($paths | Where-Object { Test-Path -LiteralPath $_ }).Count) }
     Write-Text $PreFile ([ordered]@{
-        root        = [bool]($unknown -or $RootPreexisted)
+        root        = [bool]($unknown -or $RootExisted)
         memory      = (& $was $MemDir)
         claude      = (& $was $ClaudeDir)
         claude_json = (& $was (Join-Path $HOME '.claude.json'))
