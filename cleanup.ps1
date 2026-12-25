@@ -79,6 +79,7 @@ Say '=================================================' 'Yellow'
 Say '  清除 AI 助理安裝（回到全新狀態）' 'Yellow'
 Say '                                       by Kai' 'Yellow'
 Say '=================================================' 'Yellow'
+Say '這支只給測試機用，會連你自己裝的 Claude Code、Node、Git 和 .claude 設定一起刪。只想移除懶人包，請按 Ctrl+C 離開，改用移除指令。' 'Red'
 Say '會關掉這些程式：' 'Yellow'
 if ($procs.Count) { $procs | ForEach-Object { Say ('  ' + $_.Name + '  pid ' + $_.ProcessId) 'Gray' } } else { Say '  （沒有）' 'Gray' }
 Say '會移除排程：' 'Yellow'

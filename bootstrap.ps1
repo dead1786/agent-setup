@@ -330,6 +330,28 @@ $tg = [bool]$tgToken
 # Claude Code is needed for the setup assistant (remote help) or as the AI itself
 $NeedClaude = ($remote -or $ai -eq 'claude')
 
+# what was on this computer before the first install. The uninstaller deletes a whole folder only when this says it was not
+# there (false); true, or no record, keeps it. Written once, after the questions and before anything below creates these
+# folders, and kept by later runs. An earlier run without this record may have made them itself, but nobody can tell any
+# more: then they count as the owner's (unknown = true)
+$PreFile = Join-Path $AgentDir 'preexisting.json'
+$PreHome = Read-JsonObject $PreFile
+if (-not $PreHome) {
+    $unknown = [bool]($prev -or $prevCfg -or (Test-Path (Join-Path $AgentDir 'installed.json')) -or (Test-Path $Tgterm))
+    $was = { param([string[]]$paths) [bool]($unknown -or @($paths | Where-Object { Test-Path -LiteralPath $_ }).Count) }
+    Write-Text $PreFile ([ordered]@{
+        root        = [bool]($unknown -or $RootPreexisted)
+        memory      = (& $was $MemDir)
+        claude      = (& $was $ClaudeDir)
+        claude_json = (& $was (Join-Path $HOME '.claude.json'))
+        codex       = (& $was (Join-Path $HOME '.codex'))
+        gemini      = (& $was (Join-Path $HOME '.gemini'))
+        uv_data     = (& $was (Join-Path $env:APPDATA 'uv'), (Join-Path $env:LOCALAPPDATA 'uv'))
+        voice_model = (& $was (Join-Path $HOME '.cache\huggingface\hub\models--Systran--faster-whisper-small'))
+        unknown     = $unknown
+        created     = (Get-Date).ToString('s') } | ConvertTo-Json)
+}
+
 $answers = [ordered]@{ remote = $remote; ai = $ai; agent_name = $agentName; personality = $personality; style = $style; wants = $wants
     user_name = $userName; language = $lang; user_work = $userWork; bot = $botName; owner_id = $ownerId; created = (Get-Date).ToString('s') }
 Write-Text (Join-Path $AgentDir 'answers.json') ($answers | ConvertTo-Json)
@@ -579,7 +601,9 @@ $Ours = [ordered]@{}
 foreach ($k in $Pre.Keys) { $Ours[$k] = [bool](($PrevMan -and $PrevMan.ours -and $PrevMan.ours.$k) -or ((-not $Pre[$k]) -and $Now[$k])) }
 $prevPaths = if ($PrevMan -and $PrevMan.path_added) { @($PrevMan.path_added) } else { @() }
 $pathAdded = @($prevPaths + $script:PathAdded | Where-Object { $_ } | Select-Object -Unique)
-$rootPre = [bool](($PrevMan -and $PrevMan.root_preexisted) -or $RootPreexisted)
+# the record also covers a first run that stopped half way: by now C:\AI\.agent exists and $RootPreexisted no longer sees it
+$PreHome = Read-JsonObject $PreFile
+$rootPre = [bool](($PrevMan -and $PrevMan.root_preexisted) -or $RootPreexisted -or ($PreHome -and $PreHome.root -and -not $PreHome.unknown))
 $mcpPre = [bool](($PrevMan -and $PrevMan.mcp_preexisting) -or $script:McpPre)
 # version + file_hashes: `tgterm.py update` replaces only files that still have these hashes (unchanged since installed)
 Write-Text (Join-Path $AgentDir 'installed.json') ([ordered]@{ ours = $Ours; path_added = $pathAdded; ai = $ai; remote = $remote
@@ -762,6 +786,8 @@ $env:Path = [Environment]::GetEnvironmentVariable('Path', 'User') + ';' + [Envir
 $env:PYTHONUTF8 = '1'
 $ai = '__AI__'; $name = '__NAME__'; $tg = __TG__
 $agentDir = '__AGENTDIR__'; $py = '__PY__'; $tgterm = Join-Path $agentDir 'tgterm.py'; $cfgPath = Join-Path $agentDir 'config.json'
+# Claude checks its MCP servers only in a folder it trusts, and PowerShell from the Start menu starts in C:\Windows\System32
+Set-Location '__ROOT__'
 $results = New-Object System.Collections.Specialized.OrderedDictionary
 function Section($t) { Write-Output ''; Write-Output ('### ' + $t) }
 function Result($key, $ok, $detail) { $results[$key] = $(if ($ok) { 'PASS' } else { 'FAIL' }) + $(if ($detail) { '  ' + $detail } else { '' }) }
@@ -1141,6 +1167,14 @@ if ($DryRun) {
     Say '  cd ~\agent-setup; powershell -ExecutionPolicy Bypass -File .\verify.ps1' 'Yellow'
     Say '其他 FAIL：重新貼一次安裝指令即可（會問要不要沿用上次的答案，按 Enter 就好）。' 'Yellow'
 }
+} catch {
+    Write-Host ($_ | Out-String).TrimEnd() -ForegroundColor Red
+    Say ''
+    Say '安裝停在這裡，還沒裝完（原因在上面的紅字）。' 'Yellow'
+    Say '紅字有寫怎麼處理的話，先照著做。沒有的話多半是網路斷了一下：再貼一次剛才那行安裝指令，就會接著裝（問要不要沿用上次的答案，按 Enter 就好）。' 'Yellow'
+    Say ('一直停在同一個地方的話，紀錄在 ' + $SetupDir + ' 裡。') 'DarkGray'
+    try { Stop-Transcript | Out-Null } catch {}
+    $global:LASTEXITCODE = 1
 } finally {
     # never leave the watchdog paused (if setup stopped early, the previous install keeps working)
     if (-not $DryRun -and (Test-Path $Paused)) { Remove-Item $Paused -Force -ErrorAction SilentlyContinue }

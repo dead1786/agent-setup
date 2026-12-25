@@ -35,7 +35,18 @@ $UserBin   = Join-Path $HOME 'bin'
 $GitDir    = Join-Path $env:LOCALAPPDATA 'Programs\PortableGit'
 $NodeDir   = Join-Path $env:LOCALAPPDATA 'Programs\nodejs'
 $Man       = Read-JsonObject (Join-Path $AgentDir 'installed.json')
-$script:Failed = @()
+$script:Failed = @(); $script:Kept = @()
+# what was here before the install (written by the installer). Only a clear "was not there" (false) lets a whole folder go:
+# true, an install from before this record existed, or an unreadable record keeps it, and only our own entries come out
+$Before = Read-JsonObject (Join-Path $AgentDir 'preexisting.json')
+function Was-Absent($key) { return [bool]($Before -and $Before.PSObject.Properties[$key] -and $Before.$key -is [bool] -and -not $Before.$key) }
+function Remove-Ours($key, $p) {
+    if (-not (Test-Path -LiteralPath $p)) { return }
+    if (Was-Absent $key) { Remove-Path $p } else { $script:Kept += $p }
+}
+function Remove-IfEmpty($p) {
+    if ((Test-Path -LiteralPath $p) -and -not (Get-ChildItem -LiteralPath $p -Force | Select-Object -First 1)) { Remove-Path $p }
+}
 
 if (-not (Test-Path $Root) -and -not (Test-Path $SetupDir)) { Say '這台電腦沒有找到 AI 助理的安裝。' 'Green'; return }
 
@@ -50,12 +61,13 @@ Say '                                       by Kai' 'Yellow'
 Say '=================================================' 'Yellow'
 Say '會做的事：' 'Yellow'
 Say '  ・關掉 AI 視窗、Telegram 連線，移除「自動重開」排程' 'Gray'
-Say '  ・刪除 C:\AI（AI 的規則、記憶、工具）和安裝紀錄' 'Gray'
+Say $(if (Was-Absent 'root') { '  ・刪除 C:\AI（AI 的規則、記憶、工具，還有它在裡面做的檔案）和安裝紀錄' } else { '  ・刪除 C:\AI 裡 AI 的規則、工具和安裝紀錄（資料夾裡其他檔案留著）' }) 'Gray'
 Say '  ・把安裝時改過的設定改回原本的樣子（Claude／Codex／Antigravity 的設定）' 'Gray'
 if ($ours.Count) {
     Say '  ・（可選）移除安裝時才裝的程式：' 'Gray'
     $ours | ForEach-Object { Say ('      ' + $names[$_]) 'Gray' }
 }
+Say '  你原本就有的、或分不出是不是你原本就有的資料夾會留著，最後會列出來' 'Gray'
 if (-not $Man) { Say '  （找不到安裝紀錄：只會移除 AI 助理本身，不會動任何程式）' 'DarkGray' }
 
 if ($DryRun) { Say '[dry-run] nothing changed.' 'DarkGray'; return }
@@ -67,7 +79,10 @@ $drop = @{}; if ($dropPrograms) { $ours | ForEach-Object { $drop[$_] = $true } }
 # 1. stop everything that would reopen or lock files (the task only if it is the one this installer made)
 $taskXml = cmd /c "schtasks /Query /TN agent-watchdog /XML 2>nul" | Out-String
 if ($taskXml -match 'tgterm\.py') { cmd /c "schtasks /Delete /TN agent-watchdog /F >nul 2>&1" }
-$rootPre = [bool]($Man -and $Man.root_preexisted)       # C:\AI was the user's own folder: touch only what we put in it
+# C:\AI was the user's own folder, or nobody can tell: touch only what we put in it
+$rootPre = -not (Was-Absent 'root')
+# the folders with the owner's own settings, conversations and sign-in: gone only with the program, and only if we made them
+$wipeClaude = $drop.claude -and (Was-Absent 'claude'); $wipeCodex = $drop.codex -and (Was-Absent 'codex')
 $ownDirs = if ($rootPre) { @((Join-Path $AgentDir '*'), (Join-Path $Root 'tools\windows-mcp\*')) } else { @('C:\AI\*') }
 if ((Test-Path $Py) -and (Test-Path $Tgterm)) { & $Py $Tgterm close-window 2>$null | Out-Null; Start-Sleep -Seconds 2 }
 $all = @(Get-CimInstance Win32_Process)
@@ -100,9 +115,9 @@ if ($keepMemory) {
 # go, hooks the user added stay
 $guard = Join-Path $AgentDir 'guard.py'
 if ((Test-Path $Py) -and (Test-Path $guard)) { & $Py $guard remove | Out-Host }
-# C:\AI was here before the install and stays: give it back the permissions it had
+# C:\AI was here before the install and stays: give it back the permissions it had (not when nobody can tell)
 $permState = Join-Path $env:LOCALAPPDATA ('agent-setup\perms-' + ($Root -replace '[^A-Za-z0-9]', '_'))
-if ($rootPre -and (Test-Path $Py) -and (Test-Path (Join-Path $permState 'acl-*.txt')) -and -not (Test-Path (Join-Path $permState 'perms-open'))) { & $Py $Tgterm unlock-folder | Out-Host }
+if ($Man -and $Man.root_preexisted -and (Test-Path $Py) -and (Test-Path (Join-Path $permState 'acl-*.txt')) -and -not (Test-Path (Join-Path $permState 'perms-open'))) { & $Py $Tgterm unlock-folder | Out-Host }
 if ((Test-Path $Py) -and (Test-Path $Tgterm)) {
     $restore = { param($file, [string[]]$keys)
         if (Test-Path -LiteralPath $file) {
@@ -110,7 +125,7 @@ if ((Test-Path $Py) -and (Test-Path $Tgterm)) {
             Remove-Item -LiteralPath ($file + '.bak-agent-setup') -Force -ErrorAction SilentlyContinue
         }
     }
-    if (-not $drop.claude) {
+    if (-not ($wipeClaude -and (Was-Absent 'claude_json'))) {
         & $restore (Join-Path $ClaudeDir 'settings.json') @('crossSessionInbound', 'skipDangerousModePermissionPrompt', 'disableClaudeAiConnectors', 'permissions|defaultMode', 'statusLine')
         & $restore (Join-Path $HOME '.claude.json') @('hasCompletedOnboarding', 'projects|C:/AI', ('projects|' + ($SetupDir -replace '\\', '/')))
         if ((Get-Command claude -ErrorAction SilentlyContinue) -and -not ($Man -and $Man.mcp_preexisting)) {
@@ -121,7 +136,10 @@ if ((Test-Path $Py) -and (Test-Path $Tgterm)) {
         if ($Man -and $Man.file_hashes) {
             $skillNames += @($Man.file_hashes.PSObject.Properties.Name | Where-Object { $_ -match '^skills/[A-Za-z0-9_-]+/SKILL\.md$' } | ForEach-Object { ($_ -split '/')[1] })
         }
-        foreach ($s in ($skillNames | Select-Object -Unique)) { Remove-Path (Join-Path $ClaudeDir "skills\$s") }
+        foreach ($s in ($skillNames | Select-Object -Unique)) {
+            Remove-Path (Join-Path $ClaudeDir "skills\$s\SKILL.md")
+            Remove-IfEmpty (Join-Path $ClaudeDir "skills\$s")      # files somebody else put there stay
+        }
         Remove-Path (Join-Path $ClaudeDir 'agent-setup-statusline.sh')
     }
     # ~/.gemini\config stays even when Antigravity itself is removed, so always put it back
@@ -129,7 +147,7 @@ if ((Test-Path $Py) -and (Test-Path $Tgterm)) {
     & $restore (Join-Path $HOME '.gemini\antigravity-cli\settings.json') @('trustedWorkspaces')
 }
 $codexCfg = Join-Path $HOME '.codex\config.toml'
-if ((Test-Path $codexCfg) -and -not $drop.codex) {
+if ((Test-Path $codexCfg) -and -not $wipeCodex) {
     $t = [IO.File]::ReadAllText($codexCfg)
     $t2 = $t -replace '(?ms)\r?\n\[mcp_servers\.windows-mcp\]\r?\n.*?(?=\r?\n\[|\z)', '' -replace "(?m)\r?\n\[projects\.'C:\\AI'\]\r?\ntrust_level = 'trusted'\r?\n?", "`n"
     if ($t2 -ne $t) { [IO.File]::WriteAllText($codexCfg, $t2.TrimEnd() + "`n", (New-Object Text.UTF8Encoding $false)) }
@@ -140,15 +158,17 @@ Say '安裝時改過的設定已還原。' 'Green'
 if ($drop.codex) {
     $npm = if (Test-Path (Join-Path $NodeDir 'npm.cmd')) { Join-Path $NodeDir 'npm.cmd' } else { 'npm' }
     cmd /c "`"$npm`" uninstall -g @openai/codex >nul 2>&1"
-    Remove-Path (Join-Path $HOME '.codex')
+    Remove-Ours 'codex' (Join-Path $HOME '.codex')
 }
 if ($drop.agy) {
     if (Get-Command winget -ErrorAction SilentlyContinue) { cmd /c "winget uninstall --id Google.AntigravityCLI -e --disable-interactivity >nul 2>&1" }
-    Remove-Path (Join-Path $HOME '.gemini\antigravity-cli')
+    Remove-Ours 'gemini' (Join-Path $HOME '.gemini\antigravity-cli')
 }
 if ($drop.claude) {
-    foreach ($x in (Join-Path $LocalBin 'claude.exe'), (Join-Path $HOME '.local\share\claude'), $ClaudeDir,
-                   (Join-Path $HOME '.claude.json'), (Join-Path $HOME '.claude.json.bak-agent-setup')) { Remove-Path $x }
+    foreach ($x in (Join-Path $LocalBin 'claude.exe'), (Join-Path $HOME '.local\share\claude')) { Remove-Path $x }
+    Remove-Ours 'claude' $ClaudeDir
+    Remove-Ours 'claude_json' (Join-Path $HOME '.claude.json')
+    Remove-Path (Join-Path $HOME '.claude.json.bak-agent-setup')
 }
 if ($drop.node) { Remove-Path $NodeDir }
 if ($drop.git) { Remove-Path $GitDir }
@@ -157,20 +177,32 @@ if ($drop.jq) { Remove-Path (Join-Path $UserBin 'jq.exe') }
 # 5. the assistant itself
 if ($rootPre) {
     $rulesFile = switch ($Man.ai) { 'claude' { 'CLAUDE.md' } 'codex' { 'AGENTS.md' } 'gemini' { 'GEMINI.md' } default { $null } }
-    foreach ($x in $AgentDir, (Join-Path $Root 'tools\windows-mcp'), (Join-Path $Root 'memory')) { Remove-Path $x }
+    foreach ($x in $AgentDir, (Join-Path $Root 'tools\windows-mcp')) { Remove-Path $x }
+    Remove-Ours 'memory' (Join-Path $Root 'memory')         # the AI's memory, unless the owner may have had a folder of that name
     # the rules file and what the updater may have put beside it (backups live in C:\AI\.agent, removed above)
     if ($rulesFile) { foreach ($x in '', '.new-sections.md', '.update-suggestion.md') { Remove-Path (Join-Path $Root ($rulesFile + $x)) } }
+    if ($rulesFile) {
+        # copies the installer made before it wrote its own rules: the oldest one without our marks is the owner's own file
+        $own = $null
+        foreach ($f in @(Get-ChildItem -LiteralPath $Root -Filter ($rulesFile + '.bak-*') -File -ErrorAction SilentlyContinue | Sort-Object Name)) {
+            if ([IO.File]::ReadAllText($f.FullName) -match 'agent-setup:begin') { Remove-Path $f.FullName }
+            elseif (-not $own) { $own = $f.FullName; Move-Item -LiteralPath $own -Destination (Join-Path $Root $rulesFile); Say ('  放回你原本的：' + (Join-Path $Root $rulesFile)) 'Gray' }
+        }
+    }
+    Remove-IfEmpty (Join-Path $Root 'tools')
+    Remove-IfEmpty $Root
+    if (Test-Path -LiteralPath $Root) { $script:Kept += $Root }
 } else {
     Remove-Path $Root
 }
 Remove-Path $SetupDir
 Remove-Path (Join-Path $env:LOCALAPPDATA 'agent-setup')  # saved folder permissions; a later install starts fresh
 Remove-Path (Join-Path ([Environment]::GetFolderPath('Startup')) 'agent-tg-bridge.vbs')
-Remove-Path (Join-Path $HOME '.cache\huggingface\hub\models--Systran--faster-whisper-small')   # the voice model (~500MB)
+Remove-Ours 'voice_model' (Join-Path $HOME '.cache\huggingface\hub\models--Systran--faster-whisper-small')   # ~500MB
 if ($drop.uv) {                                         # last: nothing above needs uv any more
     foreach ($x in 'uv.exe', 'uvx.exe', 'uvw.exe') { Remove-Path (Join-Path $LocalBin $x) }
-    Remove-Path (Join-Path $env:APPDATA 'uv')
-    Remove-Path (Join-Path $env:LOCALAPPDATA 'uv')
+    Remove-Ours 'uv_data' (Join-Path $env:APPDATA 'uv')
+    Remove-Ours 'uv_data' (Join-Path $env:LOCALAPPDATA 'uv')
 }
 
 # 6. PATH entries the installer added, once their folders are gone or empty
@@ -182,6 +214,10 @@ if ($Man -and $Man.path_added) {
 }
 
 Say ''
+if ($script:Kept.Count) {
+    Say '這些留著沒刪（可能有你自己的設定、登入或檔案；確定不要的話可以自己刪）：' 'Yellow'
+    $script:Kept | ForEach-Object { Say ('  ' + $_) 'Gray' }
+}
 if ($script:Failed.Count) {
     Say ('還有 ' + $script:Failed.Count + ' 項刪不掉（多半是還有視窗開著）。關掉其他終端視窗後，再貼一次這行指令。') 'Yellow'
 } else {
