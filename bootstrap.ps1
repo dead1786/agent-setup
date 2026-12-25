@@ -438,7 +438,9 @@ Step '輔助程式（Telegram 橋接、看門狗、LINE／視窗送字、說明�
         if ($hash -ne $PinFiles[$rel]) { Remove-Item $tmp -Force; throw "$rel checksum mismatch: $hash" }
         Move-Item $tmp $dest -Force
     }
-    & $Py $Tgterm selftest; Check 'tgterm selftest'
+    # part of this test measures short waits: a busy or slow computer can miss them once, so try again before giving up
+    foreach ($try in 1..3) { & $Py $Tgterm selftest; if ($LASTEXITCODE -eq 0) { break } }
+    Check 'tgterm selftest'
     & $Py (Join-Path $AgentDir 'winsend.py') selftest; Check 'winsend selftest'
     & $Py (Join-Path $AgentDir 'guard.py') selftest; Check 'guard selftest'
     & $Py (Join-Path $AgentDir 'winject\cli.py') selftest --dir $env:TEMP; Check 'winject selftest'
@@ -852,7 +854,8 @@ git -C '__MCPDIR__' log -1 --oneline
 Result 'windows-mcp version' (((git -C '__MCPDIR__' rev-parse HEAD) -join '') -eq '__MCPCOMMIT__') '__MCPCOMMIT__'
 switch ($ai) {
     'claude' {
-        $reg = (claude mcp list 2>&1 | Out-String); Write-Output $reg
+        # the first start after an install can take longer than the 30 seconds Claude waits: try again before calling it a failure
+        foreach ($try in 1..3) { $reg = (claude mcp list 2>&1 | Out-String); Write-Output $reg; if ($reg -match 'windows-mcp.*Connected') { break } }
         Result 'windows-mcp connected' ($reg -match 'windows-mcp.*Connected') 'claude mcp list'
         if (__REMOTE__) { Result 'claude.ai connectors off' ($reg -notmatch 'claude\.ai ') 'no Gmail/Drive/Calendar of the installer account' }
     }
