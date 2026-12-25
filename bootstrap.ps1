@@ -42,14 +42,14 @@ $TaskName  = 'agent-watchdog'
 # the remote helper's Claude session (same account) that receives the setup report; it renames itself to this with /rename
 $Coordinator = if ($env:AGENT_SETUP_COORDINATOR) { $env:AGENT_SETUP_COORDINATOR } else { 'agent-coordinator' }
 # helper files, pinned to one commit and checked by SHA-256 (a CDN cache can never hand out another version)
-$PinCommit = 'b30591e2caf5d8ea208eecc4f3f0d144bd2b7b0f'
+$PinCommit = '4ddbc988fa993aafc7b192a3f5f19ec298c85a7d'
 $PinFiles  = [ordered]@{
-    'tgterm.py'                  = '49b75ce2bb9a64a32b353cf7d373ae69fa53a837639141f7ed5aa3b27a227311'
+    'tgterm.py'                  = 'fae4151d12068dcbcbb712e25269321beca1f5ab5de05e7773e77460619a9f75'
     'winsend.py'                 = '0089b099a5196819cb891a6339dc03508f23204743adaff4517979e8295e5fa1'
     'skills/winsend/SKILL.md'    = '1f52e2fc29145ab7fa1ca4ac1a39eac9910b5b49306cce2716e452ffd7ada891'
     'skills/memory-rag/SKILL.md' = '21a521973b965eb624b0a1853e01299aefadbc1a2d793ca3bd3ac8cd6fb0de55'
-    'guard.py'                   = '61b73a83abcff9f227b07837dc31a9db28b3d8b9d4f0cb755071227347fc6480'
-    'vault.py'                   = '8fb57011f09d148973543555d24cd457e3b770a17c6455d51145168af9e58f86'
+    'guard.py'                   = '9f82b654c3c5973b79f616fc3ef90fc4e082b0b9124a0bc922a851228ec77136'
+    'vault.py'                   = '1726665a2ce80e4ceb28806e95fdd99fdac5c5953297d4f3605468dcb19147eb'
     'winject/__init__.py'        = 'f25abb6cb808cdcde896f4980571bd33f15adf8c2faec6fa39ff178f9c7c8153'
     'winject/common.py'          = '6aeafb77f1b54e2e01f38491199287ed8d83dc370382234b7c21ba1ac3878426'
     'winject/control.py'         = 'e8efc0c21eae168f82f494dc19dedd8b64a93f0f4a88a7c2cda208adedf10eb5'
@@ -60,7 +60,7 @@ $PinFiles  = [ordered]@{
     'skills/winject/SKILL.md'    = '7404bc6e6c504c85041e16b332920f104fc8e93abfd17140e2d6290b1d2ea964'
     'skills/alarm-system/SKILL.md' = '93768832ac6e7934dec7a09b911ba568f8e7bfc7379827c534467169dc7b6cf7'
     'skills/watchdog-alert/SKILL.md' = '9e581cee142485368943405746d44d29170c69cf87c93f9785af03d772b4f8e9'
-    'rules-sections.md'          = 'da55c045be9b6b38b7c59c2436db097696239d09bd8075554d6d392d8c8e0f8b'
+    'rules-sections.md'          = 'c7980a6ed4ecbcce66515ee2a16bfa69fb3b81eb2e01b4864ee66df50f4b3d4e'
     'statusline.sh'              = '6752be8b23865fac204289828905ac0d0ceaad93fa89cb87fed197a6bc54bd21'
     'hooks/subagent-model-required.py' = 'e84daae1116bb1001d8f989010d0aa683183032c18c6d7c8ed4ee587a4d9091d'
 }

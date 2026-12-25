@@ -1,12 +1,12 @@
 {
-  "version": "b30591e2caf5d8ea208eecc4f3f0d144bd2b7b0f",
+  "version": "4ddbc988fa993aafc7b192a3f5f19ec298c85a7d",
   "files": {
-    "tgterm.py": "49b75ce2bb9a64a32b353cf7d373ae69fa53a837639141f7ed5aa3b27a227311",
+    "tgterm.py": "fae4151d12068dcbcbb712e25269321beca1f5ab5de05e7773e77460619a9f75",
     "winsend.py": "0089b099a5196819cb891a6339dc03508f23204743adaff4517979e8295e5fa1",
     "skills/winsend/SKILL.md": "1f52e2fc29145ab7fa1ca4ac1a39eac9910b5b49306cce2716e452ffd7ada891",
     "skills/memory-rag/SKILL.md": "21a521973b965eb624b0a1853e01299aefadbc1a2d793ca3bd3ac8cd6fb0de55",
-    "guard.py": "61b73a83abcff9f227b07837dc31a9db28b3d8b9d4f0cb755071227347fc6480",
-    "vault.py": "8fb57011f09d148973543555d24cd457e3b770a17c6455d51145168af9e58f86",
+    "guard.py": "9f82b654c3c5973b79f616fc3ef90fc4e082b0b9124a0bc922a851228ec77136",
+    "vault.py": "1726665a2ce80e4ceb28806e95fdd99fdac5c5953297d4f3605468dcb19147eb",
     "winject/__init__.py": "f25abb6cb808cdcde896f4980571bd33f15adf8c2faec6fa39ff178f9c7c8153",
     "winject/common.py": "6aeafb77f1b54e2e01f38491199287ed8d83dc370382234b7c21ba1ac3878426",
     "winject/control.py": "e8efc0c21eae168f82f494dc19dedd8b64a93f0f4a88a7c2cda208adedf10eb5",
@@ -17,12 +17,15 @@
     "skills/winject/SKILL.md": "7404bc6e6c504c85041e16b332920f104fc8e93abfd17140e2d6290b1d2ea964",
     "skills/alarm-system/SKILL.md": "93768832ac6e7934dec7a09b911ba568f8e7bfc7379827c534467169dc7b6cf7",
     "skills/watchdog-alert/SKILL.md": "9e581cee142485368943405746d44d29170c69cf87c93f9785af03d772b4f8e9",
-    "rules-sections.md": "da55c045be9b6b38b7c59c2436db097696239d09bd8075554d6d392d8c8e0f8b",
+    "rules-sections.md": "c7980a6ed4ecbcce66515ee2a16bfa69fb3b81eb2e01b4864ee66df50f4b3d4e",
     "statusline.sh": "6752be8b23865fac204289828905ac0d0ceaad93fa89cb87fed197a6bc54bd21",
     "hooks/subagent-model-required.py": "e84daae1116bb1001d8f989010d0aa683183032c18c6d7c8ed4ee587a4d9091d"
   },
   "known": {
     "tgterm.py": [
+      "fae4151d12068dcbcbb712e25269321beca1f5ab5de05e7773e77460619a9f75",
+      "7f779dbb9a3a88de14d8d68982d89d307a11efe249e23e7b2a61f29a26225358",
+      "e1e7240ba723385305852932f75b5bc4b67546e35dac5c8e4f87e83a7a42e338",
       "49b75ce2bb9a64a32b353cf7d373ae69fa53a837639141f7ed5aa3b27a227311",
       "be71822c9aa55fec2586d3be6d4c61173a80dfddaacbf9c0b4d6f83b65f861ca",
       "36ccfe3b1bd4a2fda13b5b93e150e9234e824b2938281581485f153fd99ced08",
@@ -55,6 +58,8 @@
       "21a521973b965eb624b0a1853e01299aefadbc1a2d793ca3bd3ac8cd6fb0de55"
     ],
     "guard.py": [
+      "9f82b654c3c5973b79f616fc3ef90fc4e082b0b9124a0bc922a851228ec77136",
+      "71ea305f00ad9dbd64259832e1c9ab9e551f9e4fb33a8b9deb6b2a8dbaa06db5",
       "61b73a83abcff9f227b07837dc31a9db28b3d8b9d4f0cb755071227347fc6480",
       "9dce00eb931f4e60612592e79d8ef2e59bf3b74d19768c1120b8bdda85620d45",
       "9ccfb1f2e9caa969abade7662ee016b30204c322df057a3c69137cc822017c12",
@@ -63,6 +68,7 @@
       "f08398d149c00303ef6025a4aa3ea8dd5aefb087a66081097ef6018ed59be293"
     ],
     "vault.py": [
+      "1726665a2ce80e4ceb28806e95fdd99fdac5c5953297d4f3605468dcb19147eb",
       "8fb57011f09d148973543555d24cd457e3b770a17c6455d51145168af9e58f86",
       "7af5813218c319aaaf786a3001ed7888a1a0e47fc5b04c26ee74df8cc01dde58"
     ],
@@ -102,6 +108,7 @@
       "9e581cee142485368943405746d44d29170c69cf87c93f9785af03d772b4f8e9"
     ],
     "rules-sections.md": [
+      "c7980a6ed4ecbcce66515ee2a16bfa69fb3b81eb2e01b4864ee66df50f4b3d4e",
       "da55c045be9b6b38b7c59c2436db097696239d09bd8075554d6d392d8c8e0f8b",
       "4768bd3c085d8ea9c77cc97fb5b610390d447f8cbd8a98bd5c2cd6087b2bfb0b",
       "92e483cff0022e4649946199b8f7c764ecbdf96239a1cc0423d27e8afed7424a",
@@ -124,6 +131,9 @@
     "uiautomation"
   ],
   "notes": [
-    "上下文自動交接的預設門檻從 80% 改成 60%（自己用 /上下文 設過門檻的不受影響）"
+    "從開始功能表開 PowerShell 安裝，不會再裝到一半停掉",
+    "C:\\AI 資料夾收緊權限：同一台電腦的其他 Windows 帳號打不開（要放回原本的權限，說明頁有指令）",
+    "你把別人的訊息轉傳給 AI，它只會當資料看，不會照著做",
+    "/allow 一次只放行剛才那個動作，內容改了就不算；同時擋下好幾個時要加代號"
   ]
 }
