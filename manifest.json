@@ -1,5 +1,5 @@
 {
-  "version": "eabb3cb01913c93e47d539a9f1b0632da290877e",
+  "version": "454b4c3b89db601f02ab6f2c629a34ed10882a97",
   "files": {
     "tgterm.py": "fae4151d12068dcbcbb712e25269321beca1f5ab5de05e7773e77460619a9f75",
     "winsend.py": "0089b099a5196819cb891a6339dc03508f23204743adaff4517979e8295e5fa1",
@@ -18,7 +18,7 @@
     "skills/alarm-system/SKILL.md": "93768832ac6e7934dec7a09b911ba568f8e7bfc7379827c534467169dc7b6cf7",
     "skills/watchdog-alert/SKILL.md": "9e581cee142485368943405746d44d29170c69cf87c93f9785af03d772b4f8e9",
     "rules-sections.md": "c7980a6ed4ecbcce66515ee2a16bfa69fb3b81eb2e01b4864ee66df50f4b3d4e",
-    "statusline.sh": "6752be8b23865fac204289828905ac0d0ceaad93fa89cb87fed197a6bc54bd21",
+    "statusline.sh": "4749f9a2e3a0581153758070a743f34d923c634ff7aa7eed716e5fa6fb8cb659",
     "hooks/subagent-model-required.py": "e84daae1116bb1001d8f989010d0aa683183032c18c6d7c8ed4ee587a4d9091d"
   },
   "known": {
@@ -116,6 +116,7 @@
       "44da2b347ad828eb775de75b66e3097d9bb8e6eb5bed399ea66059ea5bf49bd5"
     ],
     "statusline.sh": [
+      "4749f9a2e3a0581153758070a743f34d923c634ff7aa7eed716e5fa6fb8cb659",
       "6752be8b23865fac204289828905ac0d0ceaad93fa89cb87fed197a6bc54bd21",
       "0f4ebbeeb58e4b44f71ca48ef3da143565b0bb28b432277be0d2bbf0e71bb66d",
       "1a05486fb992c72d5c815c407a88dc9c3a5a766f6df4939ca2fbbac6502dfaa0"
@@ -131,9 +132,7 @@
     "uiautomation"
   ],
   "notes": [
-    "移除更安全：分不出是不是你原本就有的資料夾，一律留著，最後列出來給你看",
-    "你的登入、對話紀錄和自己加的設定，按 Enter 就是保留；要一起刪得自己打 DELETE",
-    "你原本的規則檔（CLAUDE.md 之類）移除後會放回去",
-    "安裝中途斷網停住時，會用中文告訴你再貼一次那行指令就能接著裝；慢的電腦也比較不會誤判失敗"
+    "視窗最下面那條狀態列多一格「🧠 思考」：看得到 AI 現在的思考等級（low 到 max），中途改了會跟著變",
+    "Claude Code 太舊、沒有這個數字的電腦不會顯示這格，其他都一樣"
   ]
 }
