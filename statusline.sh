@@ -14,7 +14,7 @@ five_str="5h: $(pct_str "$five")"; if [ -n "$five" ] && [ "$remain" -gt 0 ]; the
 dur=$(echo "$input" | jq -r '.cost.total_duration_ms // 0'); dur=$(( ${dur%.*} / 1000 ))
 # thinking level (low … max) as Claude Code reports it, follows /effort; older versions and models without it: no segment
 effort=$(echo "$input" | jq -r 'if (.effort | type) == "object" then .effort.level // "" elif (.effort | type) == "string" then .effort else "" end')
-echo "🤖 ${model} │ 💭 ${bc}${bar}${reset} ${used_int}%${effort:+ │ 🧠 思考 ${effort}}"
+echo "🤖 ${model} │ 💭 ${bc}${bar}${reset} ${used_int}%${effort:+ │ 🧠 ${effort}}"
 echo "📊 ${five_str} │ 7d: $(pct_str "$seven") │ ⏱️ $((dur/60))分$((dur%60))秒"
 # weekly quota for the Telegram /status pace line: tgterm.py reads this file (nothing here is shown, errors are ignored)
 agent_dir="${AGENT_SETUP_AGENT_DIR:-C:/AI/.agent}"
