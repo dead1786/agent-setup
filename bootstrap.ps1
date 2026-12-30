@@ -42,7 +42,7 @@ $TaskName  = 'agent-watchdog'
 # the remote helper's Claude session (same account) that receives the setup report; it renames itself to this with /rename
 $Coordinator = if ($env:AGENT_SETUP_COORDINATOR) { $env:AGENT_SETUP_COORDINATOR } else { 'agent-coordinator' }
 # helper files, pinned to one commit and checked by SHA-256 (a CDN cache can never hand out another version)
-$PinCommit = '471ed7d4c9076a2fcf3ad21bd9ac1752e055e192'
+$PinCommit = '59481b640732b3c82dd493cffa54aef9261bbf83'
 $PinFiles  = [ordered]@{
     'tgterm.py'                  = '9d5bb22fab895c4573b9ac7aea89bc42858f0a38538eaf0397d1d6611f6c4b4c'
     'winsend.py'                 = '0089b099a5196819cb891a6339dc03508f23204743adaff4517979e8295e5fa1'
@@ -61,7 +61,7 @@ $PinFiles  = [ordered]@{
     'skills/alarm-system/SKILL.md' = '93768832ac6e7934dec7a09b911ba568f8e7bfc7379827c534467169dc7b6cf7'
     'skills/watchdog-alert/SKILL.md' = '9e581cee142485368943405746d44d29170c69cf87c93f9785af03d772b4f8e9'
     'rules-sections.md'          = 'c7980a6ed4ecbcce66515ee2a16bfa69fb3b81eb2e01b4864ee66df50f4b3d4e'
-    'statusline.sh'              = '4749f9a2e3a0581153758070a743f34d923c634ff7aa7eed716e5fa6fb8cb659'
+    'statusline.sh'              = '5b7ad1eb2efe29e3b36fa7ae0fcbbd97b41da3801ab38cf89ec8563b7acaf90c'
     'hooks/subagent-model-required.py' = 'e84daae1116bb1001d8f989010d0aa683183032c18c6d7c8ed4ee587a4d9091d'
 }
 # third-party programs, pinned as well: Windows-MCP by commit (v0.9.1; git checks the content against it, its uv.lock pins the

@@ -1,5 +1,5 @@
 {
-  "version": "471ed7d4c9076a2fcf3ad21bd9ac1752e055e192",
+  "version": "59481b640732b3c82dd493cffa54aef9261bbf83",
   "files": {
     "tgterm.py": "9d5bb22fab895c4573b9ac7aea89bc42858f0a38538eaf0397d1d6611f6c4b4c",
     "winsend.py": "0089b099a5196819cb891a6339dc03508f23204743adaff4517979e8295e5fa1",
@@ -18,7 +18,7 @@
     "skills/alarm-system/SKILL.md": "93768832ac6e7934dec7a09b911ba568f8e7bfc7379827c534467169dc7b6cf7",
     "skills/watchdog-alert/SKILL.md": "9e581cee142485368943405746d44d29170c69cf87c93f9785af03d772b4f8e9",
     "rules-sections.md": "c7980a6ed4ecbcce66515ee2a16bfa69fb3b81eb2e01b4864ee66df50f4b3d4e",
-    "statusline.sh": "4749f9a2e3a0581153758070a743f34d923c634ff7aa7eed716e5fa6fb8cb659",
+    "statusline.sh": "5b7ad1eb2efe29e3b36fa7ae0fcbbd97b41da3801ab38cf89ec8563b7acaf90c",
     "hooks/subagent-model-required.py": "e84daae1116bb1001d8f989010d0aa683183032c18c6d7c8ed4ee587a4d9091d"
   },
   "known": {
@@ -117,6 +117,7 @@
       "44da2b347ad828eb775de75b66e3097d9bb8e6eb5bed399ea66059ea5bf49bd5"
     ],
     "statusline.sh": [
+      "5b7ad1eb2efe29e3b36fa7ae0fcbbd97b41da3801ab38cf89ec8563b7acaf90c",
       "4749f9a2e3a0581153758070a743f34d923c634ff7aa7eed716e5fa6fb8cb659",
       "6752be8b23865fac204289828905ac0d0ceaad93fa89cb87fed197a6bc54bd21",
       "0f4ebbeeb58e4b44f71ca48ef3da143565b0bb28b432277be0d2bbf0e71bb66d",
@@ -135,6 +136,7 @@
   "notes": [
     "AI 的視窗自己重開後會縮到工作列，不擋你的畫面；要看它，點工作列上的圖示（剛裝好的第一個小時不會縮，方便登入）",
     "不想要它縮：在 Telegram 打 /縮小 關；要再開就打 /縮小 開",
-    "視窗萬一跑到螢幕外面，1 分鐘內會自己拉回來"
+    "視窗萬一跑到螢幕外面，1 分鐘內會自己拉回來",
+    "狀態列的思考等級縮短成「🧠 max」這樣，視窗窄也看得到"
   ]
 }
