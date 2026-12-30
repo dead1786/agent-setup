@@ -17,7 +17,7 @@ This is a starter kit for **trying out** your own personal AI assistant: no codi
 | Your choice of AI | Claude Code, Codex (OpenAI) or Gemini (Antigravity), with your own account |
 | Telegram remote | Message it from your phone; send photos, files and voice notes and it replies |
 | Reminders | Just say "remind me at 8 tomorrow…" or "every Monday morning…" |
-| Self-healing | Reopens the AI window if it is closed and starts again after a reboot |
+| Self-healing | Reopens the AI window if it is closed (on the taskbar, out of your way) and starts again after a reboot |
 | Safety guard | Blocks risky actions such as deleting whole folders, formatting drives, reading credential files or switching the guard off; you allow one at a time with `/allow` on Telegram |
 | Password vault | When it logs in to a site for you, the AI never sees the password; every fill waits for your "Allow" tap on Telegram |
 | Test logins and keys | When it writes code for you, the AI makes its own test accounts and lets programs read keys; it never uses your real passwords or touches live accounts |
@@ -51,6 +51,7 @@ irm https://raw.githubusercontent.com/dead1786/agent-setup/main/bootstrap.ps1 | 
 | `/status` | Is the AI running? |
 | `/stop` | Interrupt what it is doing |
 | `/restart` | Reopen the AI window (continues the conversation) |
+| `/minimize` | Whether a reopened AI window goes to the taskbar: on / off (default on) |
 | `/new` | Reopen with a fresh conversation |
 | `/screen` | Send you a screenshot of the PC |
 | `/allow` | Let the one action the guard just blocked through once (valid 10 minutes; a changed action is blocked again; add the code when several were blocked) |

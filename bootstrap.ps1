@@ -674,7 +674,7 @@ $workLine
 ## 做事方式
 - 工作資料夾是 C:\AI。不確定就先查證，不知道就說不知道。
 - 刪除檔案、花錢、替 $userName 對外發訊息或發文之前，一定先問。
-- 這個視窗被關掉後，1 分鐘內會自動重開；重開後先讀記憶再接著做。
+- 這個視窗被關掉後，1 分鐘內會自動重開（自己重開的會縮在工作列，$userName 點圖示就看得到）；重開後先讀記憶再接著做。
 
 ## 記憶
 - 記憶放在 C:\AI\memory\：一個檔記一件事（$userName 的偏好、交代過的規則、進行中的事），並在 C:\AI\memory\MEMORY.md 加一行索引。
@@ -1027,6 +1027,7 @@ if ('__AI__' -eq 'claude') {
     & $py $tgterm close-window | Out-Null
     Start-Sleep -Seconds 3
     Remove-Item (Join-Path '__AGENTDIR__' 'watchdog.lock') -Force -ErrorAction SilentlyContinue
+    Set-Content -Path (Join-Path '__AGENTDIR__' 'keep-window') -Value 'sign in'   # the owner signs in there: leave it open
     & $py $tgterm watchdog
     $up = $false
     for ($i = 0; $i -lt 30 -and -not $up; $i++) { Start-Sleep -Seconds 1; $up = ((& $py $tgterm status | Out-String) -match 'agent_pid=\d+') }
@@ -1089,7 +1090,11 @@ if ($remote) {
 }
 
 # only now (signed in, everything written) may the watchdog start and the AI window open
-if (-not $DryRun) { Set-Content -Path (Join-Path $AgentDir 'fresh-start') -Value 'install' }
+if (-not $DryRun) {
+    Set-Content -Path (Join-Path $AgentDir 'fresh-start') -Value 'install'
+    # the owner still has to sign in or look at the AI window: for an hour it is not put on the taskbar
+    Set-Content -Path (Join-Path $AgentDir 'keep-window') -Value 'install'
+}
 Step '看門狗排程（每分鐘：AI 視窗被關掉就重開、Telegram 橋接停了就重啟）' {
     schtasks.exe /Create /SC MINUTE /MO 1 /TN $TaskName /TR "$Pyw $Tgterm watchdog" /F | Out-Host
     Check 'schtasks create'
@@ -1130,7 +1135,7 @@ if ($remote) { Write-Text (Join-Path $SetupDir 'setup-prompt.txt') $prompt }
 
 Say ''
 Say '安裝完成，接下來會自動進行：' 'Green'
-Say "  1. 「$agentName」的視窗已經開著（關掉也會在 1 分鐘內自己重開）。" 'Green'
+Say "  1. 「$agentName」的視窗已經開著（關掉也會在 1 分鐘內自己重開；一小時後自己重開的會縮在工作列，點圖示就打開）。" 'Green'
 if ($ai -eq 'gemini') { Say '  2. Antigravity 第一次啟動會要你登入，請用你自己的 Google 帳號。' 'Yellow' }
 if ($ai -eq 'claude' -and $rcName -is [string] -and $rcName.Trim()) { Say "  *. 手機 Claude App／claude.ai/code 的遙控（Remote Control）清單裡，這台固定叫「$rcName」。" 'Green' }
 if ($tg) { Say "  *. 檢查時會傳一句「安裝測試成功」到你的 Telegram（@$botName），這是正常的。" 'Green' }

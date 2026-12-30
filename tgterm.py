@@ -25,10 +25,11 @@
 #   console  write key events into the agent console's input buffer (WriteConsoleInputW): no focus change, no clipboard;
 #            line breaks kept (one bracketed paste, then Enter twice); Codex gets one line
 #   paste    winject style: bring the agent window forward, paste one line with Ctrl+V, press Enter, hand focus back
-# Telegram extras (config keys; the owner flips them with /stream and /topics):
+# Telegram extras (config keys; the owner flips them with /stream, /topics and /minimize):
 #   stream   default off: `send` first grows the reply in a draft bubble (sendMessageDraft, ~2.5 s), then sends it
 #   topics   default on: replies go to the private-chat topic the owner wrote in last (topic mode is turned on by the
 #            owner in @BotFather; without it, or outside a topic, nothing changes)
+#   minimize default on: an AI window that reopened by itself goes to the taskbar (Windows Terminal or plain console)
 # Password vault: /vault (/密碼) goes to vault.py beside this file and never to the AI, a log or the inbox; the bridge
 # also receives the ✅ / ❌ taps (callback queries) that `vault.py fill` asks for and records them with vault.decide().
 import ctypes, hashlib, json, os, re, shutil, subprocess, sys, threading, time, traceback, urllib.error, urllib.parse
@@ -46,6 +47,7 @@ HANDOFF_MARK = os.path.join(BASE, "handoff-pending")   # remote setup: installer
 INBOX = os.path.join(BASE, "tg-inbox")
 LAST_SENT = os.path.join(BASE, "last-sent")            # time of the latest reply to Telegram
 FRESH = os.path.join(BASE, "fresh-start")              # next AI start opens a new conversation
+KEEP_WINDOW = os.path.join(BASE, "keep-window")        # just installed: the AI window stays open (see just_installed)
 REMINDERS = os.path.join(BASE, "reminders.json")
 THREAD = os.path.join(BASE, "tg-thread.json")          # the topic of the owner's latest message (private-chat topics)
 TASK = "agent-watchdog"                                # the scheduled task bootstrap.ps1 registers
@@ -129,8 +131,8 @@ def mark_sent():
         pass
 
 
-# config keys the owner flips from Telegram (/stream, /topics) -> value when the key is missing
-TOGGLES = {"stream": False, "topics": True}            # stream is opt-in: 11-04 a phone app hung around a draft
+# config keys the owner flips from Telegram (/stream, /topics, /minimize) -> value when the key is missing
+TOGGLES = {"stream": False, "topics": True, "minimize": True}    # stream is opt-in: 11-04 a phone app hung around a draft
 ON_WORDS, OFF_WORDS = ("開", "開啟", "on"), ("關", "關閉", "off")
 
 
@@ -838,6 +840,7 @@ COMMANDS = [("status", "AI 狀態"), ("stop", "中斷 AI 正在做的事"), ("re
             ("new", "重開並開始新對話"), ("screen", "傳目前的電腦畫面"),
             ("allow", "放行安全防護剛擋下的那個動作一次（/allow 代號＝指定哪一個）"), ("update", "更新輔助程式（/update 還原＝退回上一版）"),
             ("stream", "回覆逐字顯示 開／關（預設關）"), ("topics", "回在你傳訊息的主題 開／關"),
+            ("minimize", "AI 視窗重開後自動縮到工作列 開／關（預設開）"),
             ("vault", "密碼庫：存網站帳密給 AI 幫你登入，AI 看不到密碼（/密碼 看用法）"),
             ("quota", "週額度配速：照時間該用多少、之後每天能用多少（Claude）"),
             ("context", "上下文滿了自動交接、開新對話：看狀態、開／關、改門檻（Claude）"),
@@ -846,7 +849,7 @@ HIDDEN_COMMANDS = ("rollback",)                         # not in the Telegram me
 ALIASES = {"狀態": "status", "停": "stop", "停止": "stop", "重開": "restart", "新對話": "new",
            "畫面": "screen", "截圖": "screen", "允許": "allow", "放行": "allow", "說明": "help",
            "更新": "update", "還原": "rollback", "串流": "stream", "主題": "topics", "密碼": "vault", "密碼庫": "vault",
-           "額度": "quota", "週額度": "quota", "上下文": "context", "交接": "context"}
+           "額度": "quota", "週額度": "quota", "上下文": "context", "交接": "context", "縮小": "minimize"}
 # /vault /密碼 /密碼庫, also with a full-width slash or no space before the sub-command ("/密碼新增 …"): the text may
 # hold a password, so it is matched loosely and handled before anything else (see vault_command)
 VAULT_TEXT = re.compile(r"[/／]\s*(?:vault|密碼)", re.I)
@@ -1077,9 +1080,9 @@ def help_text():
 
 def toggles_text(cfg):
     bot = {True: "（機器人已開主題模式）", False: "（機器人沒開主題模式，回覆都在同一個聊天室）", None: ""}
-    return "逐字顯示：%s\n跟著主題回覆：%s%s" % ("開" if toggle_on(cfg, "stream") else "關",
-                                         "開" if toggle_on(cfg, "topics") else "關",
-                                         bot[bot_topics(cfg)] if toggle_on(cfg, "topics") else "")
+    return "逐字顯示：%s\n跟著主題回覆：%s%s\n重開後縮到工作列：%s" % (
+        "開" if toggle_on(cfg, "stream") else "關", "開" if toggle_on(cfg, "topics") else "關",
+        bot[bot_topics(cfg)] if toggle_on(cfg, "topics") else "", "開" if toggle_on(cfg, "minimize") else "關")
 
 
 def toggle_reply(cfg, name, on):
@@ -1088,6 +1091,11 @@ def toggle_reply(cfg, name, on):
             return ("逐字顯示：已開啟。AI 的回覆會先出現「Thinking…」，再一段段長出來（約 2.5 秒），最後變成正式訊息。\n"
                     "如果 Telegram 因此卡住或怪怪的，打 /串流 關 就恢復原狀。")
         return "逐字顯示：已關閉，AI 的回覆會整則直接送出。要再開：/串流 開"
+    if name == "minimize":
+        if on:
+            return ("自動縮小：已開啟。AI 視窗之後自動重開時會縮到工作列，不擋畫面；要看它，點工作列上的圖示。\n"
+                    "現在開著的視窗不會動。")
+        return "自動縮小：已關閉，AI 視窗重開後會留在畫面上。要再開：/縮小 開"
     if not on:
         return "跟著主題回覆：已關閉，AI 的回覆不分主題，一律送到同一個聊天室。要再開：/主題 開"
     bot = bot_topics(cfg)
@@ -1891,9 +1899,147 @@ def bridge_running():
     return False
 
 
+# ---------------------------------------------------------------- the AI window goes to the taskbar by itself
+# config "minimize" (/minimize, default on): a window that the watchdog or /restart opens is put on the taskbar, so it
+# does not cover what the owner is doing. Not in the first hour after an install: the owner still has to sign in there.
+SW_SHOWNOACTIVATE, SW_MINIMIZE = 4, 6                  # minimize hands the focus back to the window that had it
+SPARE_PLACE = (80, 80, 1180, 720)                      # when nobody knows where the window was
+TERMINALS = ("CASCADIA_HOSTING_WINDOW_CLASS", "ConsoleWindowClass")
+
+
+class WINDOWPLACEMENT(ctypes.Structure):
+    _fields_ = [("length", UINT), ("flags", UINT), ("showCmd", UINT), ("ptMinPosition", wintypes.POINT),
+                ("ptMaxPosition", wintypes.POINT), ("rcNormalPosition", wintypes.RECT)]
+
+
+u32.GetWindowPlacement.argtypes = [wintypes.HWND, ctypes.POINTER(WINDOWPLACEMENT)]
+u32.SetWindowPlacement.argtypes = [wintypes.HWND, ctypes.POINTER(WINDOWPLACEMENT)]
+u32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+u32.MonitorFromRect.restype = HANDLE
+u32.MonitorFromRect.argtypes = [ctypes.POINTER(wintypes.RECT), DWORD]
+u32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+
+
+class real_pixels:
+    """true screen coordinates in this thread: with a screen scaled to 125 or 150 %, Windows hands an old-style program
+    converted ones, and with two screens scaled differently those can miss the screen (needs Windows 10 1703)"""
+    def __enter__(self):
+        self.call = getattr(u32, "SetThreadDpiAwarenessContext", None)
+        if self.call:
+            self.call.restype, self.call.argtypes = HANDLE, [HANDLE]
+            self.before = self.call(-4)                     # per monitor, version 2; 0 = this Windows does not know it
+
+    def __exit__(self, *exc):
+        if self.call and self.before:
+            self.call(self.before)
+
+
+class Screen:
+    """the window calls the two functions below need (the selftest hands them a fake one)"""
+    @staticmethod
+    def find(title):
+        """terminal windows only: a folder or a browser tab can carry the AI's name too"""
+        kind, out = ctypes.create_unicode_buffer(64), []
+        for hwnd in find_windows(title):
+            u32.GetClassNameW(hwnd, kind, 64)
+            if kind.value in TERMINALS:
+                out.append(hwnd)
+        return out
+
+    @staticmethod
+    def place(hwnd):
+        """(on the taskbar?, where it is, where it opens from the taskbar); None once the window is gone"""
+        p, r = WINDOWPLACEMENT(), wintypes.RECT()
+        p.length = ctypes.sizeof(p)
+        if not u32.GetWindowPlacement(hwnd, ctypes.byref(p)) or not u32.GetWindowRect(hwnd, ctypes.byref(r)):
+            return None
+        n = p.rcNormalPosition
+        return bool(u32.IsIconic(hwnd)), (r.left, r.top, r.right, r.bottom), (n.left, n.top, n.right, n.bottom)
+
+    @staticmethod
+    def visible(rect):
+        return bool(u32.MonitorFromRect(ctypes.byref(wintypes.RECT(*rect)), 0))    # 0: no nearest-monitor guess
+
+    @staticmethod
+    def put(hwnd, show, rect):
+        p = WINDOWPLACEMENT()
+        p.length = ctypes.sizeof(p)
+        u32.GetWindowPlacement(hwnd, ctypes.byref(p))
+        # 2: a maximized window opens maximized again; 4: asked for, not waited for (a hung window must not hang us)
+        p.flags = (2 if p.showCmd == 3 else p.flags & 2) | 4
+        p.showCmd, p.rcNormalPosition = show, wintypes.RECT(*rect)
+        return bool(u32.SetWindowPlacement(hwnd, ctypes.byref(p)))
+
+
+def lost(place, screen=Screen):
+    """on no screen, or opening from the taskbar onto no screen: the owner cannot reach this window"""
+    small, here, opens = place
+    return not screen.visible(opens) or not (small or screen.visible(here))
+
+
+def minimize_new_window(title, old, wait=30, settle=10, screen=Screen, clock=time):
+    """put the AI window that was just opened on the taskbar -> what happened. `old`: windows with this title from before.
+    Windows Terminal ignores a minimized start and shows itself once more right after. On a slow PC (12-25) that met our
+    minimize halfway: "open" at -32000,-32000, on no screen. So every minimize also writes the place the window opened at."""
+    start = clock.time()
+    while True:
+        new = [h for h in screen.find(title) if h not in old]
+        if new:
+            break
+        if clock.time() - start > wait:
+            return "no new window to minimize"
+        clock.sleep(0.25)
+    hwnd, home, start = new[0], None, clock.time()
+    while clock.time() - start < settle:
+        place = screen.place(hwnd)
+        if place is None:
+            return "the window closed again"
+        if home is None and screen.visible(place[2]):
+            home = place[2]
+        if not place[0] or lost(place, screen):
+            screen.put(hwnd, SW_MINIMIZE, home or SPARE_PLACE)
+        clock.sleep(0.25)
+    place = screen.place(hwnd)
+    if place and lost(place, screen):
+        screen.put(hwnd, SW_SHOWNOACTIVATE, home or SPARE_PLACE)     # better in the way than out of reach
+        return "stayed off the screen: opened it instead"
+    return "minimized" if place and place[0] else "left open"
+
+
+def minimize_in_background(title, old):
+    def work():
+        try:
+            with real_pixels():
+                log("agent window: " + minimize_new_window(title, old), WATCHDOG_LOG)
+        except Exception:
+            log("agent window: " + traceback.format_exc(), WATCHDOG_LOG)
+    threading.Thread(target=work).start()               # not a daemon: the watchdog process ends only after this
+
+
+def rescue_window(cfg, screen=Screen):
+    """an AI window that ended up on no screen comes back where the owner can reach it -> how many"""
+    n = 0
+    if screen.visible(SPARE_PLACE):                     # a PC without any screen right now: nothing to compare with
+        for hwnd in screen.find(cfg.get("agent_name", "Agent")):
+            place = screen.place(hwnd)
+            if place and lost(place, screen):
+                screen.put(hwnd, SW_MINIMIZE if place[0] or toggle_on(cfg, "minimize") else SW_SHOWNOACTIVATE, SPARE_PLACE)
+                n += 1
+    return n
+
+
+def just_installed():
+    """bootstrap.ps1 and handoff.ps1 touch KEEP_WINDOW when the owner has to do something in the AI window"""
+    try:
+        return time.time() - os.path.getmtime(KEEP_WINDOW) < 3600
+    except OSError:
+        return False
+
+
 def open_agent_window(cfg):
     ps = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", os.path.join(BASE, "run-agent.ps1")]
-    root = cfg.get("root", r"C:\AI")
+    root, name = cfg.get("root", r"C:\AI"), cfg.get("agent_name", "Agent")
+    small = toggle_on(cfg, "minimize") and not just_installed()
     wt = shutil.which("wt.exe")
     if not wt:
         # the Store alias is not always on PATH for the watchdog (11-03: a PC opened the AI in a plain console,
@@ -1902,12 +2048,18 @@ def open_agent_window(cfg):
         wt = alias if os.path.lexists(alias) else None
     if wt:
         # Windows Terminal keeps this title no matter what the AI prints
+        old = find_windows(name)
         try:
-            subprocess.Popen([wt, "-w", "new", "--title", cfg.get("agent_name", "Agent"), "--suppressApplicationTitle", "-d", root] + ps)
+            subprocess.Popen([wt, "-w", "new", "--title", name, "--suppressApplicationTitle", "-d", root] + ps)
+            if small:
+                minimize_in_background(name, old)
             return "Windows Terminal"
         except OSError as e:
             log("wt.exe failed (%r): opening a plain console instead" % e, WATCHDOG_LOG)
-    subprocess.Popen(ps, cwd=root, creationflags=CREATE_NEW_CONSOLE)
+    start = subprocess.STARTUPINFO()
+    if small:                                           # a plain console does start minimized when asked
+        start.dwFlags, start.wShowWindow = subprocess.STARTF_USESHOWWINDOW, 7
+    subprocess.Popen(ps, cwd=root, creationflags=CREATE_NEW_CONSOLE, startupinfo=start)
     return "console (no Windows Terminal: the AI may rename the window)"
 
 
@@ -2173,6 +2325,13 @@ def watchdog():
             with open(lock, "w") as f:
                 f.write(time.strftime("%Y-%m-%d %H:%M:%S"))
             log("opened agent window (%s)" % open_agent_window(cfg), WATCHDOG_LOG)
+    else:
+        try:
+            with real_pixels():
+                if rescue_window(cfg):
+                    log("agent window was on no screen: put it back", WATCHDOG_LOG)
+        except Exception:
+            log("agent window: " + traceback.format_exc(), WATCHDOG_LOG)
     if cfg.get("token") and not bridge_running():
         start_bridge()
         log("started Telegram bridge", WATCHDOG_LOG)
@@ -3728,6 +3887,7 @@ def selftest():
     selftest_quota()
     selftest_context()
     selftest_remote_control()
+    selftest_minimize()
     print("selftest ok")
 
 
@@ -4196,6 +4356,90 @@ def selftest_logon_trigger():
     finally:
         shutil.rmtree(d)
         LOGON_MARK, BASE = saved
+
+
+def selftest_minimize():
+    """a reopened AI window goes to the taskbar and is never lost; fake windows, screen and clock, nothing is opened"""
+    import tempfile
+    global KEEP_WINDOW
+    home, nowhere = (100, 100, 900, 700), (-32000, -32000, -31840, -31972)
+
+    class Fake:
+        """window 7 opens at 0.5 s; `later` = {seconds after opening: state it jumps to}; stubborn: ignores minimize"""
+        def __init__(self, later=(), stubborn=False, opens=0.5, closes=1e9, there=(3,)):
+            self.now, self.later, self.stubborn, self.opens, self.closes = 0.0, dict(later), stubborn, opens, closes
+            self.there, self.state, self.puts = list(there), (False, home, home), []
+
+        def time(self):
+            return self.now
+
+        def sleep(self, s):
+            self.now += s
+            for at in [a for a in self.later if self.now >= self.opens + a]:
+                self.state = self.later.pop(at)
+
+        def find(self, title):
+            return self.there + ([7] if self.opens <= self.now < self.closes else [])
+
+        def place(self, hwnd):
+            assert hwnd == 7, "a window that was already there was touched"
+            return self.state if self.now < self.closes else None
+
+        def visible(self, rect):
+            return rect[0] > -30000
+
+        def put(self, hwnd, show, rect):
+            assert hwnd == 7
+            self.puts.append((show, rect))
+            if show != SW_MINIMIZE:
+                self.state = (False, rect, rect)
+            elif not self.stubborn:
+                self.state = (True, nowhere, rect)
+
+    def run(**kw):
+        f = Fake(**kw)
+        return minimize_new_window("AI", [3], screen=f, clock=f), f
+    said, f = run(later={0.3: (False, home, home)})                                 # shows itself once more
+    assert said == "minimized" and f.state == (True, nowhere, home) and f.puts == [(SW_MINIMIZE, home)] * 2, (said, f.puts)
+    for bad in ((False, nowhere, home), (False, nowhere, nowhere), (True, nowhere, nowhere)):    # 12-25: half minimized
+        said, f = run(later={2: bad})
+        assert said == "minimized" and f.state == (True, nowhere, home), (bad, said, f.state)
+    said, f = run(later={0.1: (False, nowhere, nowhere)}, stubborn=True)            # never obeys: on the screen, not lost
+    assert said.startswith("stayed off") and f.state == (False, home, home), (said, f.state)
+    said, f = run(stubborn=True)
+    assert said == "left open" and f.state == (False, home, home), said
+    said, f = run(opens=99)
+    assert said.startswith("no new window") and 30 < f.now < 31 and not f.puts, (said, f.now)
+    assert run(closes=3)[0] == "the window closed again"
+    for state, on, puts in (((True, nowhere, home), True, []), ((False, home, home), True, []),
+                            ((False, nowhere, home), True, [(SW_MINIMIZE, SPARE_PLACE)]),
+                            ((True, nowhere, nowhere), False, [(SW_MINIMIZE, SPARE_PLACE)]),
+                            ((False, nowhere, nowhere), False, [(SW_SHOWNOACTIVATE, SPARE_PLACE)])):
+        f = Fake(opens=0, there=())
+        f.state = state
+        assert rescue_window({"agent_name": "AI", "minimize": on}, f) == len(puts) and f.puts == puts, (state, f.puts)
+    f = Fake(opens=0, there=())
+    f.state, f.visible = (False, nowhere, nowhere), lambda rect: False              # no screen at all: hands off
+    assert rescue_window({}, f) == 0 and not f.puts
+    saved, d = (KEEP_WINDOW, subprocess.Popen, shutil.which, globals()["minimize_in_background"]), tempfile.mkdtemp()
+    KEEP_WINDOW, ran = os.path.join(d, "keep-window"), []
+    try:
+        subprocess.Popen = lambda args, **kw: ran.append(os.path.basename(args[0]))
+        globals()["minimize_in_background"] = lambda title, old: ran.append("small")
+        cfg = {"agent_name": "selftest: no such window", "root": d}
+        for minimize, mark_age, want in ((None, None, ["wt.exe", "small"]), (False, None, ["wt.exe"]),
+                                         (None, 60, ["wt.exe"]), (None, 3700, ["wt.exe", "small"])):
+            shutil.which = lambda name: "wt.exe"
+            if mark_age:
+                open(KEEP_WINDOW, "w").close()
+                os.utime(KEEP_WINDOW, (time.time() - mark_age,) * 2)
+            open_agent_window(dict(cfg, minimize=minimize))
+            assert ran == want, (minimize, mark_age, ran)
+            ran.clear()
+    finally:
+        KEEP_WINDOW, subprocess.Popen, shutil.which, globals()["minimize_in_background"] = saved
+        shutil.rmtree(d, ignore_errors=True)
+    assert toggle_on({}, "minimize") and ALIASES["縮小"] == "minimize" and "縮到工作列" in toggle_reply({}, "minimize", True)
 
 
 def selftest_telegram():
