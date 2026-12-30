@@ -42,9 +42,9 @@ $TaskName  = 'agent-watchdog'
 # the remote helper's Claude session (same account) that receives the setup report; it renames itself to this with /rename
 $Coordinator = if ($env:AGENT_SETUP_COORDINATOR) { $env:AGENT_SETUP_COORDINATOR } else { 'agent-coordinator' }
 # helper files, pinned to one commit and checked by SHA-256 (a CDN cache can never hand out another version)
-$PinCommit = '454b4c3b89db601f02ab6f2c629a34ed10882a97'
+$PinCommit = '471ed7d4c9076a2fcf3ad21bd9ac1752e055e192'
 $PinFiles  = [ordered]@{
-    'tgterm.py'                  = 'fae4151d12068dcbcbb712e25269321beca1f5ab5de05e7773e77460619a9f75'
+    'tgterm.py'                  = '9d5bb22fab895c4573b9ac7aea89bc42858f0a38538eaf0397d1d6611f6c4b4c'
     'winsend.py'                 = '0089b099a5196819cb891a6339dc03508f23204743adaff4517979e8295e5fa1'
     'skills/winsend/SKILL.md'    = '1f52e2fc29145ab7fa1ca4ac1a39eac9910b5b49306cce2716e452ffd7ada891'
     'skills/memory-rag/SKILL.md' = '21a521973b965eb624b0a1853e01299aefadbc1a2d793ca3bd3ac8cd6fb0de55'

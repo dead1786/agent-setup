@@ -1,7 +1,7 @@
 {
-  "version": "454b4c3b89db601f02ab6f2c629a34ed10882a97",
+  "version": "471ed7d4c9076a2fcf3ad21bd9ac1752e055e192",
   "files": {
-    "tgterm.py": "fae4151d12068dcbcbb712e25269321beca1f5ab5de05e7773e77460619a9f75",
+    "tgterm.py": "9d5bb22fab895c4573b9ac7aea89bc42858f0a38538eaf0397d1d6611f6c4b4c",
     "winsend.py": "0089b099a5196819cb891a6339dc03508f23204743adaff4517979e8295e5fa1",
     "skills/winsend/SKILL.md": "1f52e2fc29145ab7fa1ca4ac1a39eac9910b5b49306cce2716e452ffd7ada891",
     "skills/memory-rag/SKILL.md": "21a521973b965eb624b0a1853e01299aefadbc1a2d793ca3bd3ac8cd6fb0de55",
@@ -23,6 +23,7 @@
   },
   "known": {
     "tgterm.py": [
+      "9d5bb22fab895c4573b9ac7aea89bc42858f0a38538eaf0397d1d6611f6c4b4c",
       "fae4151d12068dcbcbb712e25269321beca1f5ab5de05e7773e77460619a9f75",
       "7f779dbb9a3a88de14d8d68982d89d307a11efe249e23e7b2a61f29a26225358",
       "e1e7240ba723385305852932f75b5bc4b67546e35dac5c8e4f87e83a7a42e338",
@@ -132,7 +133,8 @@
     "uiautomation"
   ],
   "notes": [
-    "視窗最下面那條狀態列多一格「🧠 思考」：看得到 AI 現在的思考等級（low 到 max），中途改了會跟著變",
-    "Claude Code 太舊、沒有這個數字的電腦不會顯示這格，其他都一樣"
+    "AI 的視窗自己重開後會縮到工作列，不擋你的畫面；要看它，點工作列上的圖示（剛裝好的第一個小時不會縮，方便登入）",
+    "不想要它縮：在 Telegram 打 /縮小 關；要再開就打 /縮小 開",
+    "視窗萬一跑到螢幕外面，1 分鐘內會自己拉回來"
   ]
 }
