@@ -385,6 +385,10 @@ HANDLE, DWORD, BOOL, UINT = wintypes.HANDLE, wintypes.DWORD, wintypes.BOOL, wint
 k32.CreateFileW.restype = HANDLE
 k32.CreateFileW.argtypes = [wintypes.LPCWSTR, DWORD, DWORD, ctypes.c_void_p, DWORD, DWORD, HANDLE]
 k32.AttachConsole.argtypes = [DWORD]
+k32.GetStdHandle.restype = HANDLE
+k32.GetStdHandle.argtypes = [DWORD]
+k32.SetStdHandle.argtypes = [DWORD, HANDLE]
+STD_HANDLES = (0xFFFFFFF6, 0xFFFFFFF5, 0xFFFFFFF4)      # stdin, stdout, stderr
 k32.CloseHandle.argtypes = [HANDLE]
 k32.OpenProcess.restype = HANDLE
 k32.OpenProcess.argtypes = [DWORD, BOOL, DWORD]
@@ -545,6 +549,7 @@ def _chunks(recs, size=256):
 
 
 def write_console(pid, recs):
+    before = [k32.GetStdHandle(n) for n in STD_HANDLES]
     k32.FreeConsole()
     if not k32.AttachConsole(pid):
         raise OSError("AttachConsole(%s) failed: %s" % (pid, ctypes.get_last_error()))
@@ -565,6 +570,10 @@ def write_console(pid, recs):
             k32.CloseHandle(h)
     finally:
         k32.FreeConsole()
+        # attaching gave this windowless process the terminal's standard handles; they are dead now, and with them every
+        # later subprocess.run(capture_output=True) stops at "the handle is invalid" (a video after the first message)
+        for n, h in zip(STD_HANDLES, before):
+            k32.SetStdHandle(n, h)
 
 
 def inject_console(text, kind=None):
