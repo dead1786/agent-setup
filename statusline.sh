@@ -35,4 +35,16 @@ if [ -d "$agent_dir" ]; then
   fi
   rm -f "$tmp" 2>/dev/null
 fi
+# the same numbers once more per conversation: the two files above are shared, any other conversation on this computer
+# overwrites them, and tgterm.py must only act on the one in the AI window
+if [ -d "$agent_dir" ]; then
+  out=$(echo "$input" | jq -r 'select(.session_id | type == "string") | ({used: .context_window.used_percentage, ts: now, session: .session_id, transcript: (.transcript_path // null), seven_day: .rate_limits.seven_day.used_percentage, resets_at: (.rate_limits.seven_day.resets_at // null)} | tojson), .session_id' 2>/dev/null)
+  out=${out//$'\r'/}; sid=${out#*$'\n'}
+  if [[ "$sid" =~ ^[A-Za-z0-9-]{8,64}$ ]]; then
+    dir="$agent_dir/session-status"; file="$dir/$sid.json"; tmp="$file.$$.tmp"
+    # a new conversation: the moment to drop files nobody wrote for 3 days (not on every draw)
+    [ -e "$file" ] || { mkdir -p "$dir"; /usr/bin/find "$dir" -maxdepth 1 -type f -name '*.json*' -mtime +2 -delete; } 2>/dev/null
+    { printf '%s\n' "${out%%$'\n'*}" > "$tmp" && mv -f "$tmp" "$file" || rm -f "$tmp"; } 2>/dev/null
+  fi
+fi
 exit 0

@@ -480,6 +480,99 @@ def agent_pid():
     return pid if info[1] <= written + 2 else None
 
 
+class PROCESSENTRY32W(ctypes.Structure):
+    _fields_ = [("dwSize", DWORD), ("cntUsage", DWORD), ("th32ProcessID", DWORD), ("th32DefaultHeapID", ctypes.c_size_t),
+                ("th32ModuleID", DWORD), ("cntThreads", DWORD), ("th32ParentProcessID", DWORD),
+                ("pcPriClassBase", wintypes.LONG), ("dwFlags", DWORD), ("szExeFile", wintypes.WCHAR * 260)]
+
+
+k32.CreateToolhelp32Snapshot.restype = HANDLE
+k32.CreateToolhelp32Snapshot.argtypes = [DWORD, DWORD]
+k32.Process32FirstW.argtypes = k32.Process32NextW.argtypes = [HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+
+
+def process_parents():
+    """{pid: parent pid} of every process ({} when Windows does not say)"""
+    h = k32.CreateToolhelp32Snapshot(0x2, 0)            # TH32CS_SNAPPROCESS
+    if not h or h == ctypes.c_void_p(-1).value:
+        return {}
+    try:
+        e, out = PROCESSENTRY32W(), {}
+        e.dwSize = ctypes.sizeof(e)
+        ok = k32.Process32FirstW(h, ctypes.byref(e))
+        while ok:
+            out[e.th32ProcessID] = e.th32ParentProcessID
+            ok = k32.Process32NextW(h, ctypes.byref(e))
+        return out
+    finally:
+        k32.CloseHandle(h)
+
+
+# Claude Code keeps one <pid>.json per running conversation here: pid, sessionId, kind, cwd, startedAt (ms)
+SESSIONS = os.path.join(os.environ.get("AGENT_SETUP_HOME") or os.path.expanduser("~"), ".claude", "sessions")
+SESSION_ID = re.compile(r"[A-Za-z0-9-]{8,64}")          # statusline.sh uses the same rule for its file names
+
+
+def live_sessions():
+    """Claude Code conversations whose process is still running; files that are broken or left behind are skipped"""
+    try:
+        names = [n for n in os.listdir(SESSIONS) if re.fullmatch(r"\d+\.json", n)]
+    except OSError:
+        return []
+    out = []
+    for n in names:
+        d = load_json(os.path.join(SESSIONS, n), None)
+        if not isinstance(d, dict):
+            continue
+        pid, sid, at = d.get("pid"), d.get("sessionId"), d.get("startedAt")
+        if (type(pid) is not int or not 0 < pid < 1 << 32 or type(at) not in (int, float)
+                or not isinstance(sid, str) or not SESSION_ID.fullmatch(sid)):
+            continue
+        info = process_info(pid)
+        if not info or info[1] > at / 1000 + 10:        # gone, or a later process that reused the pid
+            continue
+        out.append({"pid": pid, "session": sid, "kind": d.get("kind"), "started": at / 1000,
+                    "cwd": d["cwd"] if isinstance(d.get("cwd"), str) else "", "status": d.get("status"),
+                    "updated": [d.get("updatedAt"), d.get("statusUpdatedAt")]})
+    return out
+
+
+def ancestors_up_to(pid, top, parents):
+    """the pids from `pid`'s parent up to `top`, or None when `top` is not above it"""
+    chain, info = [], process_info(pid)
+    while info and len(chain) < 64:
+        up = parents.get(pid)
+        above = process_info(up) if up else None
+        if not above or above[1] > info[1] + 1:         # the real parent is gone, its pid belongs to something newer
+            return None
+        chain.append(up)
+        if up == top:
+            return chain
+        pid, info = up, above
+    return None
+
+
+def main_session():
+    """the conversation in the AI window ({"pid", "session", "started", "cwd", "kind"}), or None when it cannot be told.
+    Other conversations (a background one, another window, one the AI itself started) are not it"""
+    try:
+        host = agent_pid()
+        sessions = live_sessions() if host else []
+        if not sessions:
+            return None
+        parents, pids, found = process_parents(), {x["pid"] for x in sessions}, []
+        for x in sessions:
+            if x["kind"] and x["kind"] != "interactive":
+                continue
+            chain = ancestors_up_to(x["pid"], host, parents)
+            if chain and not pids.intersection(chain):  # below another conversation: that one started it
+                found.append(x)
+        return max(found, key=lambda x: x["started"]) if found else None
+    except Exception as e:
+        log("main session: %r" % e, WATCHDOG_LOG)
+        return None
+
+
 class AlreadyTyped(RuntimeError):
     """keys already reached the agent's input box: the caller must not type the text again (winject checks the note)"""
     def __init__(self, msg):
@@ -1121,6 +1214,9 @@ def toggle_reply(cfg, name, on):
 # default Saturday 14:00, local time). No file, a broken one, or one from before the last reset: nothing is shown or sent.
 QUOTA = os.path.join(BASE, "quota.json")
 QUOTA_STATE = os.path.join(BASE, "quota-state.json")
+# one <session id>.json per conversation, also from statusline.sh: {"used", "ts", "session", "transcript", "seven_day",
+# "resets_at"}. QUOTA and CTX are shared: any conversation on this computer, also a forgotten one, overwrites them
+SESSION_STATUS = os.path.join(BASE, "session-status")
 WEEK = 7 * 86400
 QUOTA_WARN, QUOTA_DANGER = 5.0, 10.0                   # points ahead of the pace line
 QUOTA_REPEAT = 12 * 3600                               # the same level is not sent again within 12 hours
@@ -1183,9 +1279,18 @@ def week_start(at, cfg, resets_at=None):
     return r.timestamp(), "setting"
 
 
+def session_status(sid):
+    """what statusline.sh last wrote for that conversation, or None"""
+    d = load_json(os.path.join(SESSION_STATUS, sid + ".json"), None)
+    return d if isinstance(d, dict) else None
+
+
 def quota_pace(cfg, now=None, fresh_only=False):
     """the pace numbers, or None when there is nothing trustworthy to say"""
-    q = load_json(QUOTA, None)
+    main = main_session()
+    q = session_status(main["session"]) if main else None
+    if not q or not _num(q.get("seven_day")):           # an older statusline.sh, or no number in it: the shared file
+        q = load_json(QUOTA, None)
     if not isinstance(q, dict):
         return None
     used, ts = q.get("seven_day"), q.get("ts")
@@ -1335,6 +1440,9 @@ def quota_command(cfg, arg=""):
 #              The AI window restarted by someone else (/new, /restart) -> back to watch
 #   restarted  the new window has been up CTX_WAKE seconds -> "read the last part of HANDOFF.md and carry on" ->
 #              watch, quiet for CTX_COOLDOWN; not up (or the note not typed) within CTX_LOST -> Telegram tells the owner
+# Only the number of the conversation in the AI window counts (main_session); when that cannot be told: nothing happens.
+# CTX_STATE also keeps "restarts" (times of the automatic restarts; CTX_LOOP_MAX within CTX_LOOP and one more is due ->
+# "stopped_until" the next day or /上下文 開, the owner is told once) and leftover_watch's keys.
 # config "context_restart": false (/上下文 關) turns it off. Every failure is logged; the watchdog goes on.
 CTX = os.path.join(BASE, "context.json")
 CTX_STATE = os.path.join(BASE, "context-state.json")
@@ -1348,6 +1456,11 @@ CTX_LOST = 5 * 60                                      # the new window still no
 CTX_COOLDOWN = 30 * 60                                 # after a restart: nothing again for this long
 CTX_FAIL_WAIT = 10 * 60                                # the note could not be typed: try again this much later
 CTX_FAILS = 3                                          # ...this many times in a row, then tell the owner
+CTX_LOOP, CTX_LOOP_MAX = 2 * 3600, 2                   # this many automatic restarts within 2 hours, then stop
+LEFTOVER_EVERY = 3600                                  # look for older conversations this often (and after a restart)
+LEFTOVER_IDLE = 2 * 3600                               # stop a background one only when it did nothing for this long
+LEFTOVER_GONE = 10                                     # seconds its process gets to end after `claude stop`
+LEFTOVER_KEYS = ("leftover_told", "leftover_tried", "leftover_checked")
 HANDOFF_NAME = "HANDOFF.md"
 _ctx_running = [False]                                 # restart_agent() runs the watchdog again: not this part
 
@@ -1376,18 +1489,26 @@ def handoff_path(cfg):
 
 
 def ctx_snapshot(now=None, since=None):
-    """the statusline's number -> {"used", "ts", "fresh", "transcript"}, or None when it is missing, odd, from the
-    future, or older than `since` (the start of the AI window running now: an earlier one is another conversation)"""
-    c = load_json(CTX, None)
-    if not isinstance(c, dict) or not _num(c.get("used")) or not _num(c.get("ts")):
+    """the statusline's number for the conversation in the AI window -> {"used", "ts", "fresh", "transcript"}, or None
+    when that conversation is not known or its number is missing, odd, from the future, or older than `since` (the start
+    of the AI window running now). CTX is only for an older statusline.sh, and only when it is about that conversation"""
+    main = main_session()
+    if not main:
         return None
+    shared = load_json(CTX, None)
+    if not isinstance(shared, dict) or shared.get("session") != main["session"]:
+        shared = None
     now = time.time() if now is None else now
-    ts = float(c["ts"])
-    if ts > now + 60 or (since is not None and ts < since):
-        return None
-    tr = c.get("transcript")
-    return {"used": max(0.0, float(c["used"])), "ts": ts, "fresh": now - ts <= CTX_FRESH,
-            "transcript": tr if isinstance(tr, str) and tr.strip() else None}
+    for c in (session_status(main["session"]), shared):
+        if not c or not _num(c.get("used")) or not _num(c.get("ts")):
+            continue
+        ts = float(c["ts"])
+        if ts > now + 60 or (since is not None and ts < since):
+            continue
+        tr = c.get("transcript")
+        return {"used": max(0.0, float(c["used"])), "ts": ts, "fresh": now - ts <= CTX_FRESH,
+                "transcript": tr if isinstance(tr, str) and tr.strip() else None}
+    return None
 
 
 def turn_ended(lines):
@@ -1518,15 +1639,135 @@ def ctx_watch(cfg, now=None):
         with named_lock("Local\\agent-context", wait=0) as lock:
             if lock.owned:
                 _ctx_watch(cfg, now)
+                try:
+                    leftover_watch(cfg, time.time() if now is None else now)
+                except Exception as e:                  # an extra: the rest of the watchdog goes on
+                    log("context: leftovers: %r" % e, WATCHDOG_LOG)
     finally:
         _ctx_running[0] = False
+
+
+def ctx_stopped(state, now):
+    """restarted too often: no more until then, or until /上下文 開"""
+    return isinstance(state, dict) and _num(state.get("stopped_until")) and now < state["stopped_until"]
+
+
+def ctx_stop_until(now):
+    """the next midnight (local time), at least CTX_LOOP away"""
+    import datetime as dt
+    day = dt.datetime.fromtimestamp(now).replace(hour=0, minute=0, second=0, microsecond=0) + dt.timedelta(days=1)
+    return max(day.timestamp(), now + CTX_LOOP)
+
+
+def leftover_idle(x, now):
+    """seconds since a background conversation last did anything, or None: it is working, has a window of its own, or
+    that cannot be told (a missing time or conversation file counts as unknown)"""
+    if x["kind"] != "bg" or x["status"] != "idle" or not all(_num(t) for t in x["updated"]):
+        return None
+    times = [t / 1000 for t in x["updated"]]
+    projects = os.path.join(os.path.dirname(SESSIONS), "projects")
+    try:
+        files = [os.path.join(projects, n, x["session"] + ".jsonl") for n in os.listdir(projects)]
+        files = [os.path.getmtime(f) for f in files if os.path.exists(f)]
+    except OSError:
+        return None
+    return now - max(times + files) if files else None
+
+
+def claude_stop(short):
+    """Claude Code's own `claude stop <id>` (the conversation is kept) -> exit code, or None when it could not run"""
+    local = os.path.join(os.path.expanduser("~"), ".local", "bin", "claude.exe")
+    exe = shutil.which("claude.exe") or (local if os.path.exists(local) else None) or shutil.which("claude.cmd")
+    if not exe:
+        return None
+    try:
+        # no pipes: with the npm shim a timeout ends only cmd.exe, and reading a pipe would go on waiting
+        return subprocess.run([exe, "stop", short], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, timeout=30, creationflags=CREATE_NO_WINDOW).returncode
+    except (OSError, subprocess.SubprocessError) as e:
+        log("claude stop: %r" % e, WATCHDOG_LOG)
+        return None
+
+
+def stop_leftover(x):
+    """ask Claude Code to stop it; True only when its process is really gone. Never killed from here"""
+    code = claude_stop(x["session"][:8])
+    end = time.time() + LEFTOVER_GONE
+    while True:
+        info = process_info(x["pid"])
+        gone = not info or info[1] > x["started"] + 10
+        if gone or code is None or time.time() >= end:
+            break
+        time.sleep(0.5)
+    log("context: claude stop pid %d: exit %s, %s" % (x["pid"], code, "gone" if gone else "still running"), WATCHDOG_LOG)
+    return gone
+
+
+def leftover_watch(cfg, now):
+    """conversations an earlier AI window left running in the AI's folder use up the quota. Every LEFTOVER_EVERY, and
+    right after an automatic restart: a background one idle for LEFTOVER_IDLE is stopped (config "stop_leftover": false =
+    never), the owner is told; any other is only mentioned, once. In CTX_STATE: "leftover_told", "leftover_tried"
+    (session ids; `claude stop` runs once per conversation) and "leftover_checked" (time)"""
+    if cfg.get("ai") not in (None, "", "claude"):
+        return
+    st = load_json(CTX_STATE, None)
+    st = st if isinstance(st, dict) else {}
+    last = st.get("leftover_checked")
+    if _num(last) and 0 <= now - last < LEFTOVER_EVERY:
+        return
+    main = main_session()
+    if not main:                                        # no AI window, or not known which one: nothing is "older"
+        return
+    told, tried = (list(st[k]) if isinstance(st.get(k), list) else [] for k in LEFTOVER_KEYS[:2])
+
+    def save():
+        st.update({k: v[-50:] for k, v in (("leftover_told", told), ("leftover_tried", tried)) if v},
+                  leftover_checked=now)
+        save_json(CTX_STATE, st)
+    save()
+    folder = lambda path: os.path.normcase(os.path.normpath(path)) if path else None
+    root, name = folder(cfg.get("root") or r"C:\AI"), cfg.get("agent_name") or "AI"
+    since = lambda x: time.strftime("%m/%d %H:%M", time.localtime(x["started"]))
+    mention = []
+    for x in live_sessions():
+        if (x["pid"] == main["pid"] or x["session"] == main["session"] or x["started"] >= main["started"]
+                or folder(x["cwd"]) != root or x["kind"] not in (None, "", "interactive", "bg")):   # e.g. Claude's own daemon
+            continue
+        idle = leftover_idle(x, now)
+        if (cfg.get("stop_leftover") is not False and idle is not None and idle >= LEFTOVER_IDLE
+                and x["session"] not in tried):
+            tried.append(x["session"])
+            save()                                      # before it runs: never twice, whatever happens next
+            if stop_leftover(x):
+                ctx_notify(cfg, "🧹 關掉了一個沒人用的舊背景對話（%s 開始，閒了 %.0f 小時），免得它吃額度。\n"
+                                "內容沒有刪，要接回來跟 %s 說（對話編號 %s）。不要自動關：跟 %s 說把 stop_leftover 設成 false"
+                                % (since(x), idle / 3600, name, x["session"][:8], name))
+                continue
+        if x["session"] not in told:
+            mention.append(x)
+    if mention:
+        log("context: older conversations still running: %s" % ", ".join("pid %d" % x["pid"] for x in mention), WATCHDOG_LOG)
+        if ctx_notify(cfg, "ℹ️ 除了現在的對話，還有舊對話開著，會吃你的額度：\n%s\n要關掉就跟 %s 說；是你自己開著在用的就不用管。"
+                           % ("\n".join("・%s 開始的（程序編號 %d）" % (since(x), x["pid"]) for x in mention), name)):
+            told += [x["session"] for x in mention]
+            save()
 
 
 def _ctx_watch(cfg, now=None):
     now = time.time() if now is None else now
     before = load_json(CTX_STATE, None)
     before = before if isinstance(before, dict) else {}
-    enabled = ctx_enabled(cfg)
+    restarts = before["restarts"] if isinstance(before.get("restarts"), list) else []
+    restarts = [t for t in restarts if _num(t) and 0 <= now - t < CTX_LOOP]
+    leftover = {k: before[k] for k in LEFTOVER_KEYS if k in before}
+    stopped = before["stopped_until"] if ctx_stopped(before, now) else None
+
+    def keep(st):
+        """the state to save: the phase, plus what outlives it"""
+        st = {k: v for k, v in st.items() if k not in ("restarts", "stopped_until") + LEFTOVER_KEYS}
+        st.update(leftover, **{k: v for k, v in (("restarts", restarts), ("stopped_until", stopped)) if v})
+        return st
+    enabled = ctx_enabled(cfg) and not stopped
     if not enabled and (before.get("phase") or "watch") == "watch":
         return
     pid = agent_pid()
@@ -1545,7 +1786,15 @@ def _ctx_watch(cfg, now=None):
            "handoff": handoff}
     st, action = ctx_decide(before, obs, now)
     name = cfg.get("agent_name") or "AI"
-    if action == "remind":
+    if action in ("remind", "restart") and len(restarts) >= CTX_LOOP_MAX:
+        stopped = ctx_stop_until(now)
+        st, action = {"phase": "watch"}, None
+        log("context: %d automatic restarts within %d hours, stopped" % (len(restarts), CTX_LOOP // 3600), WATCHDOG_LOG)
+        ctx_notify(cfg, "⚠️ %s 在 %d 小時內已經自動換了 %d 次新對話，現在又顯示 %.0f%%，可能是數字讀錯了，先停止自動重開，免得白燒額度。\n"
+                        "%s 之後會自己恢復；要現在就繼續：/上下文 開"
+                        % (name, CTX_LOOP // 3600, len(restarts), used if used is not None else st.get("used") or threshold,
+                           time.strftime("%m/%d %H:%M", time.localtime(stopped))), quiet=False)
+    elif action == "remind":
         if ctx_tell(remind_handoff_text(cfg, used)):
             st["fails"] = 0
             log("context %.0f%%: asked the AI to write the hand-over" % used, WATCHDOG_LOG)
@@ -1562,7 +1811,8 @@ def _ctx_watch(cfg, now=None):
     elif action == "restart" and not (agent_pid() == pid and ai_idle(snap["transcript"], now)):
         st, action = before, None                       # it got busy (or the window changed) just now: next minute
     elif action == "restart":
-        save_json(CTX_STATE, {"phase": "restarting", "restarted_at": now})   # a crash from here on still ends in "wake"
+        restarts.append(now)
+        save_json(CTX_STATE, keep({"phase": "restarting", "restarted_at": now}))   # a crash from here on still ends in "wake"
         err = None
         try:
             restart_agent(cfg, fresh=True)
@@ -1578,6 +1828,7 @@ def _ctx_watch(cfg, now=None):
                 os.remove(FRESH)                        # no new conversation the next time it starts by itself
             except OSError:
                 pass
+            restarts.remove(now)
             st = {"phase": "watch", "until": now + CTX_RETRY}
             log("context: restart failed: %s" % err, WATCHDOG_LOG)
             ctx_notify(cfg, "⚠️ 交接寫好了，但自動重開沒成功（%s），%s 還在原本的對話。可以打 /新對話 手動重開。"
@@ -1590,6 +1841,7 @@ def _ctx_watch(cfg, now=None):
             st = {"phase": "watch", "until": float(st.get("restarted_at") or now) + CTX_COOLDOWN}
             log("context: wake note typed", WATCHDOG_LOG)
             ctx_notify(cfg, "🔄 %s 已開新對話，正在讀交接接著做。" % name)
+            leftover.pop("leftover_checked", None)      # leftover_watch runs right after this
         else:
             log("context: the wake note could not be typed yet", WATCHDOG_LOG)
     elif action == "giveup":
@@ -1603,6 +1855,7 @@ def _ctx_watch(cfg, now=None):
         log("context: the new AI window is not up, or the wake note could not be typed", WATCHDOG_LOG)
         ctx_notify(cfg, "⚠️ %s 重開成新對話後，%d 分鐘內沒能叫它讀交接（視窗沒起來或打不進字）。"
                         "請看一下 AI 視窗，或打 /狀態。" % (name, CTX_LOST // 60), quiet=False)
+    st = keep(st)
     if st != before:
         save_json(CTX_STATE, st)
 
@@ -1617,6 +1870,8 @@ def ctx_line(cfg):
     now = "上下文 %.0f%%" % snap["used"] if snap else "上下文 —"
     if not ctx_enabled(cfg):
         return now + "｜自動交接重開：關"
+    if ctx_stopped(load_json(CTX_STATE, None), time.time()):
+        return now + "｜重開太多次，自動重開暫停中（/上下文 開 可繼續）"
     return now + "｜滿 %d%% 自動交接並開新對話" % ctx_threshold(cfg)
 
 
@@ -1636,6 +1891,11 @@ def context_command(cfg, arg=""):
         disk = load_cfg()
         disk["context_restart"] = cfg["context_restart"] = low in ON_WORDS
         save_json(CFG, disk)
+        if disk["context_restart"]:                     # also starts over after "restarted too often"
+            with named_lock("Local\\agent-context", wait=5000):
+                st = load_json(CTX_STATE, None)
+                if isinstance(st, dict) and ("restarts" in st or "stopped_until" in st):
+                    save_json(CTX_STATE, {k: v for k, v in st.items() if k not in ("restarts", "stopped_until")})
         return ("上下文自動交接：已開啟（用到 %d%% 會請 AI 寫交接，寫好後自動開新對話接著做）。" % ctx_threshold(cfg)
                 if disk["context_restart"] else "上下文自動交接：已關閉（滿了也不會自動重開）。要再開：/上下文 開")
     if arg:
@@ -3895,6 +4155,7 @@ def selftest():
     selftest_telegram()
     selftest_quota()
     selftest_context()
+    selftest_sessions()
     selftest_remote_control()
     selftest_minimize()
     print("selftest ok")
@@ -3904,7 +4165,7 @@ def selftest_quota():
     """weekly quota pace: reset-time parsing, the week math, the /status line, when a note goes out (temp files only;
     Telegram is never called: tg is swapped for a recorder)"""
     import datetime as dt, tempfile
-    global QUOTA, QUOTA_STATE, CFG, WATCHDOG_LOG, tg
+    global QUOTA, QUOTA_STATE, CFG, WATCHDOG_LOG, tg, SESSION_STATUS, main_session
     assert parse_reset("週六 14:00") == (5, 14, 0) and parse_reset("星期日 9點") == (6, 9, 0)
     assert parse_reset("sat 14:30") == (5, 14, 30) and parse_reset("Saturday 8") == (5, 8, 0) and parse_reset("六 14：05") == (5, 14, 5)
     assert parse_reset("週八 14:00") is None and parse_reset("週六 25:00") is None and parse_reset("") is None
@@ -3921,8 +4182,11 @@ def selftest_quota():
     assert week_start(wed, {}, sat14 + WEEK) == (sat14, "claude")
     assert week_start(wed, {}, sat14) == (sat14, "claude")                 # a reset time already past: the next one
     assert week_start(wed, {}, sat14 + 3 * WEEK) == (sat14, "claude")      # too far ahead: rolled back
-    saved = (QUOTA, QUOTA_STATE, CFG, WATCHDOG_LOG, tg)
+    saved = (QUOTA, QUOTA_STATE, CFG, WATCHDOG_LOG, tg, SESSION_STATUS, main_session)
     d = tempfile.mkdtemp()
+    SESSION_STATUS = os.path.join(d, "session-status")
+    os.mkdir(SESSION_STATUS)
+    main_session = lambda: None
     QUOTA, QUOTA_STATE, CFG, WATCHDOG_LOG = (os.path.join(d, n) for n in ("quota.json", "qs.json", "config.json", "w.log"))
     sent = []
     tg = lambda cfg, method, _timeout=70, **params: sent.append((method, params)) or {"ok": True}
@@ -3949,6 +4213,16 @@ def selftest_quota():
         save_json(QUOTA, {"seven_day": 56, "resets_at": "2026-11-21T06:00:00Z", "ts": wed - 60})
         p = quota_pace(cfg, wed)
         assert p["source"] == "claude" and p["resets"] == epoch_of("2026-11-21T06:00:00Z") and p["level"] in (0, 1, 2)
+        # the AI window's own conversation first; without a number of its own, the shared file
+        save_json(QUOTA, {"seven_day": 90, "ts": wed - 60})
+        main_session = lambda: {"session": "main-0001"}
+        assert quota_pace(cfg, wed)["used"] == 90
+        save_json(os.path.join(SESSION_STATUS, "main-0001.json"), {"used": 8, "seven_day": None, "ts": wed - 60})
+        assert quota_pace(cfg, wed)["used"] == 90
+        save_json(os.path.join(SESSION_STATUS, "main-0001.json"), {"used": 8, "seven_day": 40, "ts": wed - 90})
+        assert quota_pace(cfg, wed)["used"] == 40 and quota_pace(cfg, wed)["ts"] == wed - 90
+        main_session = lambda: None
+        assert quota_pace(cfg, wed)["used"] == 90
         # notes: 注意 / 危險 once, the same level not again within 12 h, back to 正常 starts over
         pace = lambda lv, ws=sat14: {"level": lv, "week_start": ws}
         st, due = quota_decide(None, pace(1), wed)
@@ -3990,7 +4264,7 @@ def selftest_quota():
         assert "還沒有週額度資料" in quota_command(c) and "週二 08:00" in quota_command(c)
     finally:
         shutil.rmtree(d)
-        QUOTA, QUOTA_STATE, CFG, WATCHDOG_LOG, tg = saved
+        QUOTA, QUOTA_STATE, CFG, WATCHDOG_LOG, tg, SESSION_STATUS, main_session = saved
     assert ALIASES["額度"] == "quota" and "/額度" in help_text()
 
 
@@ -3999,6 +4273,7 @@ def selftest_context():
     (temp files only; Telegram, typing, the window and the agent pid are all swapped for recorders)"""
     import tempfile
     global CTX, CTX_STATE, CFG, WATCHDOG_LOG, FRESH, tg, tell_ai_out, restart_agent, agent_pid, process_info
+    global SESSION_STATUS, main_session, leftover_watch
     assert ctx_threshold({}) == 60 and ctx_threshold({"context_threshold": 85}) == 85
     assert ctx_threshold({"context_threshold": "90%"}) == 90 and ctx_threshold({"context_threshold": 30}) == 50
     assert ctx_threshold({"context_threshold": 99}) == 95 and ctx_threshold({"context_threshold": True}) == 60
@@ -4052,8 +4327,12 @@ def selftest_context():
     assert ctx_decide(rs, o(), now + CTX_LOST)[1] == "lost"                       # up, but the note never got in
     assert ctx_decide({"phase": "watch", "until": now + CTX_COOLDOWN}, o(), now + 600)[1] is None   # cooling down
     assert ctx_decide({"phase": "odd", "until": "x"}, o(), now)[1] == "remind"     # a broken state file starts over
-    saved = (CTX, CTX_STATE, CFG, WATCHDOG_LOG, FRESH, tg, tell_ai_out, restart_agent, agent_pid, process_info)
+    saved = (CTX, CTX_STATE, CFG, WATCHDOG_LOG, FRESH, tg, tell_ai_out, restart_agent, agent_pid, process_info,
+             SESSION_STATUS, main_session, leftover_watch)
+    leftover_watch = lambda cfg, now: None                # has its own test
     d = tempfile.mkdtemp()
+    SESSION_STATUS = os.path.join(d, "session-status")
+    main_session = lambda: {"pid": 101, "session": "main-0001", "started": now - 7000, "cwd": "", "kind": "interactive"}
     CTX, CTX_STATE, CFG, WATCHDOG_LOG, FRESH = (os.path.join(d, n) for n in
                                                 ("context.json", "cs.json", "config.json", "w.log", "fresh-start"))
     sent, typed, restarts, pid = [], [], [], [100]
@@ -4082,18 +4361,18 @@ def selftest_context():
             with open(CTX, "w", encoding="utf-8") as f:
                 f.write(bad)
             assert ctx_snapshot(now) is None, bad
-        save_json(CTX, {"used": 85, "ts": now + 3600, "transcript": tr})
+        save_json(CTX, {"used": 85, "ts": now + 3600, "transcript": tr, "session": "main-0001"})
         assert ctx_snapshot(now) is None                                          # from the future
-        save_json(CTX, {"used": 85, "ts": now - 8000, "transcript": tr})
+        save_json(CTX, {"used": 85, "ts": now - 8000, "transcript": tr, "session": "main-0001"})
         assert ctx_snapshot(now, since=now - 7200) is None                        # from an earlier AI window
-        save_json(CTX, {"used": 85, "ts": now - CTX_FRESH - 1, "transcript": tr})
+        save_json(CTX, {"used": 85, "ts": now - CTX_FRESH - 1, "transcript": tr, "session": "main-0001"})
         assert ctx_snapshot(now)["fresh"] is False
         ctx_watch(cfg, now)                                                       # stale number: nothing
         assert not typed and not sent and load_json(CTX_STATE, {}).get("phase") in (None, "watch")
-        save_json(CTX, {"used": 59, "ts": now - 60, "transcript": tr})
+        save_json(CTX, {"used": 59, "ts": now - 60, "transcript": tr, "session": "main-0001"})
         ctx_watch(cfg, now)
         assert not typed
-        save_json(CTX, {"used": 85.4, "ts": now - 60, "transcript": tr})
+        save_json(CTX, {"used": 85.4, "ts": now - 60, "transcript": tr, "session": "main-0001"})
         ctx_watch(dict(cfg, context_restart=False), now)                         # turned off
         ctx_watch(dict(cfg, ai="codex"), now)
         assert not typed and not sent
@@ -4127,13 +4406,13 @@ def selftest_context():
         ctx_watch(cfg, now + 300)                                                 # stage 2: a new conversation
         assert restarts == [True] and os.path.exists(FRESH), restarts
         st = load_json(CTX_STATE, {})
-        assert st == {"phase": "restarted", "restarted_at": now + 300}, st
+        assert st == {"phase": "restarted", "restarted_at": now + 300, "restarts": [now + 300]}, st
         assert len(typed) == 1 and len(sent) == 1
         ctx_watch(cfg, now + 300 + CTX_WAKE)                                      # the wake note, Telegram
         assert len(typed) == 2 and "最後一段" in typed[1] and hp in typed[1] and "新對話" in sent[-1]["text"], typed
         st = load_json(CTX_STATE, {})
-        assert st == {"phase": "watch", "until": now + 300 + CTX_COOLDOWN}, st
-        save_json(CTX, {"used": 90, "ts": now + 400, "transcript": tr})          # a new number from the new window
+        assert st == {"phase": "watch", "until": now + 300 + CTX_COOLDOWN, "restarts": [now + 300]}, st
+        save_json(CTX, {"used": 90, "ts": now + 400, "transcript": tr, "session": "main-0001"})          # a new number from the new window
         ctx_watch(cfg, now + 600)                                                 # cooling down
         assert len(typed) == 2 and len(restarts) == 1
         # the note cannot be typed: retry in 10 minutes; the third time, tell the owner and wait longer
@@ -4141,7 +4420,7 @@ def selftest_context():
         save_json(CTX_STATE, {"phase": "watch"})
         for i in range(CTX_FAILS):
             t = now + 1000 + i * CTX_FAIL_WAIT
-            save_json(CTX, {"used": 90, "ts": t - 60, "transcript": tr})
+            save_json(CTX, {"used": 90, "ts": t - 60, "transcript": tr, "session": "main-0001"})
             ctx_watch(cfg, t)
             assert len(typed) == 3 + i and (i == CTX_FAILS - 1 or load_json(CTX_STATE, {})["fails"] == i + 1)
         st = load_json(CTX_STATE, {})
@@ -4170,7 +4449,7 @@ def selftest_context():
         assert load_json(CTX_STATE, {}) == {"phase": "watch", "until": now + CTX_WAIT + CTX_RETRY}
         # the old window does not go away: no new conversation later either, the owner is told
         restart_agent = lambda cfg, fresh=False: open(FRESH, "w").close()
-        save_json(CTX, {"used": 90, "ts": now + 200, "transcript": tr})
+        save_json(CTX, {"used": 90, "ts": now + 200, "transcript": tr, "session": "main-0001"})
         save_json(CTX_STATE, {"phase": "reminded", "reminded_at": now, "used": 90, "host": now + 100})
         with open(hp, "w", encoding="utf-8") as f:
             f.write("## 交接\n")
@@ -4187,7 +4466,7 @@ def selftest_context():
         tg = lambda *a, **k: (_ for _ in ()).throw(OSError("offline"))
         save_json(CTX_STATE, {"phase": "reminded", "reminded_at": now, "used": 90, "host": now + 100})
         ctx_watch(cfg, now + 300)
-        assert load_json(CTX_STATE, {}) == {"phase": "restarted", "restarted_at": now + 300}
+        assert load_json(CTX_STATE, {}) == {"phase": "restarted", "restarted_at": now + 300, "restarts": [now + 300]}
         ctx_watch(cfg, now + 300 + CTX_LOST)                                      # never came back: told (offline: logged)
         assert load_json(CTX_STATE, {})["phase"] == "watch" and "not sent" in load_text(WATCHDOG_LOG)
         # /上下文: settings land in config.json
@@ -4199,13 +4478,256 @@ def selftest_context():
         assert "已關閉" in context_command(c, "關") and load_cfg()["context_restart"] is False
         assert "自動交接重開：關" in ctx_line(c) and "已開啟" in context_command(c, "開") and load_cfg()["context_restart"]
         pid[0], process_info = 200, lambda p: ("powershell.exe", 0.0)      # /status runs on the real clock
-        save_json(CTX, {"used": 61.6, "ts": time.time() - 10, "transcript": tr})
+        save_json(CTX, {"used": 61.6, "ts": time.time() - 10, "transcript": tr, "session": "main-0001"})
         assert "滿 90% 自動交接並開新對話" in context_command(c) and ctx_line(c).startswith("上下文 62%")
         assert ctx_line({"ai": "codex"}) is None
     finally:
         shutil.rmtree(d)
-        CTX, CTX_STATE, CFG, WATCHDOG_LOG, FRESH, tg, tell_ai_out, restart_agent, agent_pid, process_info = saved
+        (CTX, CTX_STATE, CFG, WATCHDOG_LOG, FRESH, tg, tell_ai_out, restart_agent, agent_pid, process_info,
+         SESSION_STATUS, main_session, leftover_watch) = saved
     assert ALIASES["上下文"] == "context" and "/上下文" in help_text() and not _ctx_running[0]
+
+
+def selftest_sessions():
+    """which conversation is the AI window's: only its number counts; leftovers, the restart loop, statusline.sh itself
+    (temp files only; the process table, Telegram, typing and the window are swapped)"""
+    import tempfile
+    global CTX, CTX_STATE, CFG, WATCHDOG_LOG, FRESH, SESSION_STATUS, SESSIONS
+    global tg, tell_ai_out, restart_agent, agent_pid, process_info, process_parents, claude_stop, LEFTOVER_GONE
+    assert process_parents().get(os.getpid()) == os.getppid()                      # the real process table
+    saved = (CTX, CTX_STATE, CFG, WATCHDOG_LOG, FRESH, SESSION_STATUS, SESSIONS,
+             tg, tell_ai_out, restart_agent, agent_pid, process_info, process_parents, claude_stop, LEFTOVER_GONE)
+    d = tempfile.mkdtemp()
+    CTX, CTX_STATE, CFG, WATCHDOG_LOG, FRESH, SESSION_STATUS, SESSIONS = (os.path.join(d, n) for n in (
+        "context.json", "cs.json", "config.json", "w.log", "fresh-start", "session-status", "sessions"))
+    now = 1_800_000_000.0
+    # window 100 (PowerShell) > 101 (the AI) > 102 (a shell) > 103; 300 has no living parent; 50 = the desktop
+    parents = {100: 50, 101: 100, 102: 101, 103: 102, 300: 299}
+    starts = {50: now - 90000, 100: now - 7200, 101: now - 7190, 102: now - 600, 103: now - 500, 300: now - 80000}
+    sent, typed, restarts, stops = [], [], [], []
+    LEFTOVER_GONE = 0
+    claude_stop = lambda short: stops.append(short) or 1                          # the real command never runs here
+    tg = lambda cfg, method, _timeout=70, **params: sent.append(params) or {"ok": True}
+    tell_ai_out = lambda text: typed.append(text) or "ok console pid 100"
+    agent_pid = lambda: 100
+    process_info = lambda p: ("x.exe", starts[p]) if p in starts else None
+    process_parents = lambda: dict(parents)
+    MAIN, OLD = "main-0001", "old-00001"
+
+    def session(pid, sid, **k):
+        save_json(os.path.join(SESSIONS, "%d.json" % pid), dict(
+            {"pid": pid, "sessionId": sid, "kind": "interactive", "cwd": d, "startedAt": starts[pid] * 1000 + 900}, **k))
+
+    def status(sid, used, ts):
+        rec = {"used": used, "ts": ts, "session": sid, "transcript": tr, "seven_day": 10, "resets_at": None}
+        save_json(os.path.join(SESSION_STATUS, sid + ".json"), rec)
+        save_json(CTX, {k: rec[k] for k in ("used", "ts", "session", "transcript")})
+    main_id = lambda: (main_session() or {}).get("session")
+    try:
+        cfg = {"token": "x", "owner_id": 1, "ai": "claude", "agent_name": "小星", "root": d}
+        tr = os.path.join(d, "conv.jsonl")
+        with open(tr, "w", encoding="utf-8") as f:
+            f.write(json.dumps({"type": "system", "subtype": "turn_duration"}) + "\n")
+        os.utime(tr, (now - 300, now - 300))
+        os.mkdir(SESSION_STATUS)
+        status(MAIN, 82, now - 30)
+        ctx_watch(cfg, now)                                                       # no sessions folder: nothing, no error
+        assert main_session() is None and ctx_snapshot(now) is None and not typed and not sent
+        os.mkdir(SESSIONS)
+        for n, bad in (("101.json", "not json"), ("102.json", "[1]"), ("103.json", '{"pid": "103"}'), ("300.key", "x"),
+                       ("50.json", '{"pid": 50, "sessionId": "../../evil", "startedAt": 1}')):
+            with open(os.path.join(SESSIONS, n), "w", encoding="utf-8") as f:
+                f.write(bad)
+        ctx_watch(cfg, now)
+        assert main_session() is None and not typed and not sent
+        for n in os.listdir(SESSIONS):
+            os.remove(os.path.join(SESSIONS, n))
+        session(101, MAIN, kind="bg")                                             # not a normal window
+        ctx_watch(cfg, now)
+        assert main_session() is None and not typed
+        session(101, MAIN, startedAt=(starts[101] - 5000) * 1000)                 # left behind, the pid was reused
+        assert main_session() is None
+        session(101, MAIN)
+        assert main_id() == MAIN
+        session(101, MAIN, kind=None)                                             # an older Claude Code: no kind
+        assert main_id() == MAIN
+        session(101, MAIN)
+        session(300, OLD)
+        session(103, "child-001")                                                 # started by the AI itself, newer
+        assert main_id() == MAIN and len(live_sessions()) == 3
+        os.remove(os.path.join(SESSIONS, "103.json"))
+        parents[300] = 100                                                        # its parent's pid is the window's now
+        assert main_id() == MAIN
+        parents[300] = 299
+        # another conversation at 82% written last, the AI's own at 8%: nothing
+        status(MAIN, 8, now - 60)
+        status(OLD, 82, now - 30)
+        ctx_watch(cfg, now)
+        assert ctx_snapshot(now)["used"] == 8 and not typed and not restarts
+        assert len(sent) == 1 and "舊對話" in sent[0]["text"]                       # only the hourly look at leftovers
+        # the AI's own at 82%, another at 8% written last: the hand-over starts
+        status(MAIN, 82, now - 60)
+        status(OLD, 8, now - 30)
+        ctx_watch(cfg, now)
+        assert len(typed) == 1 and "82%" in typed[0] and load_json(CTX_STATE, {})["phase"] == "reminded", typed
+        # only the shared file (an older statusline.sh): used when it is about the AI's conversation
+        shutil.rmtree(SESSION_STATUS)
+        assert ctx_snapshot(now) is None
+        save_json(CTX, {"used": 70, "ts": now - 30, "session": MAIN, "transcript": tr})
+        assert ctx_snapshot(now)["used"] == 70
+        save_json(CTX, {"used": 70, "ts": now - 30, "transcript": tr})
+        assert ctx_snapshot(now) is None
+        os.mkdir(SESSION_STATUS)
+
+        # automatic restarts: the older conversation is told once, the third restart within 2 hours does not happen
+        def fake_restart(cfg, fresh=False):
+            restarts.append(fresh)
+            agent_pid_now[0] = None
+        agent_pid_now = [100]
+        agent_pid = lambda: agent_pid_now[0]
+        restart_agent = fake_restart
+        hp = os.path.join(d, HANDOFF_NAME)
+        session(103, "other-001", cwd="C:\\other")                                # another folder: not ours to mention
+        starts[101] = now - 7000
+        session(101, MAIN)
+        starts[103] = now - 7100
+        session(103, "other-001", cwd="C:\\other")
+        save_json(CTX_STATE, {"phase": "watch", "leftover_checked": now - 60})     # looked a minute ago: the restart asks again
+        del sent[:], typed[:]
+        t = now
+
+        def round_(t):
+            """one hand-over from the note to the wake note"""
+            agent_pid_now[0] = 100
+            status(MAIN, 82, t - 5)
+            os.utime(tr, (t - 300, t - 300))
+            ctx_watch(cfg, t)
+            with open(hp, "w", encoding="utf-8") as f:
+                f.write("x")
+            os.utime(hp, (t + 30, t + 30))
+            ctx_watch(cfg, t + 60)
+            agent_pid_now[0] = 100
+            ctx_watch(cfg, t + 60 + CTX_WAKE)
+        ctx_watch(cfg, t)
+        assert not sent
+        round_(t)
+        notes = lambda word: [x for x in sent if word in x["text"]]
+        assert restarts == [True] and len(notes("舊對話")) == 1, sent
+        assert "程序編號 300" in notes("舊對話")[0]["text"] and "101" not in notes("舊對話")[0]["text"]
+        assert "103" not in notes("舊對話")[0]["text"] and load_json(CTX_STATE, {})["leftover_told"] == [OLD]
+        t += 40 * 60
+        round_(t)
+        assert len(restarts) == 2 and len(notes("舊對話")) == 1 and len(load_json(CTX_STATE, {})["restarts"]) == 2
+        assert not notes("先停止自動重開")
+        n, t = len(typed), t + 40 * 60
+        round_(t)
+        assert len(restarts) == 2 and len(typed) == n and len(notes("先停止自動重開")) == 1, sent
+        st = load_json(CTX_STATE, {})
+        assert st["stopped_until"] >= t + CTX_LOOP and st["leftover_told"] == [OLD] and st["phase"] == "watch", st
+        round_(t + 3000)
+        assert len(restarts) == 2 and len(typed) == n and len(notes("先停止自動重開")) == 1
+        saved_st = load_json(CTX_STATE, {})
+        round_(st["stopped_until"] + 60)                                          # the next day: works again
+        assert len(restarts) == 3 and "stopped_until" not in load_json(CTX_STATE, {})
+        assert len(notes("舊對話")) == 1
+        # a note already typed when the limit is reached: no restart either
+        save_json(CTX_STATE, {"phase": "reminded", "reminded_at": t, "used": 82, "host": starts[100], "restarts": [t - 60, t - 30]})
+        os.utime(hp, (t + 30, t + 30))
+        status(MAIN, 82, t)
+        os.utime(tr, (t - 300, t - 300))
+        ctx_watch(cfg, t + 60)
+        assert len(restarts) == 3 and len(notes("先停止自動重開")) == 2
+        # /上下文 開 starts over at once
+        save_json(CFG, dict(cfg))
+        save_json(CTX_STATE, dict(saved_st, stopped_until=time.time() + 999))
+        assert "暫停中" in ctx_line(cfg)
+        assert "已開啟" in context_command(load_cfg(), "開") and "暫停中" not in ctx_line(cfg)
+        assert load_json(CTX_STATE, {}) == {k: v for k, v in saved_st.items() if k not in ("restarts", "stopped_until")}
+        round_(t + 3000)
+        assert len(restarts) == 4 and not stops                                   # 300 has a window: never stopped
+        # leftovers: only an idle background one from before this window is stopped, through Claude's own command
+        agent_pid_now[0] = 100
+        conv = os.path.join(d, "projects", "p", OLD + ".jsonl")
+        os.makedirs(os.path.dirname(conv))
+        open(conv, "w").close()
+
+        def leftover(hours=3, file_hours=3, ok=True, conf=cfg, keep_state=False, at=now, **k):
+            """-> (`claude stop` calls, notes) of one look"""
+            global claude_stop
+            starts[300] = now - 80000
+            ms = (at - hours * 3600) * 1000
+            session(300, OLD, **dict({"kind": "bg", "status": "idle", "updatedAt": ms, "statusUpdatedAt": ms}, **k))
+            os.utime(conv, (at - file_hours * 3600,) * 2)
+            if not keep_state:
+                save_json(CTX_STATE, {"phase": "watch"})
+            del sent[:], stops[:]
+            claude_stop = lambda short: stops.append(short) or (starts.pop(300) and 0 if ok else 1)
+            leftover_watch(conf, at)
+            return list(stops), [x["text"] for x in sent]
+        calls, told = leftover()
+        assert calls == [OLD[:8]] and len(told) == 1 and "關掉了" in told[0] and "3 小時" in told[0], (calls, told)
+        for k in ({"status": "busy"}, {"status": None}, {"hours": 1}, {"file_hours": 1}, {"statusUpdatedAt": None},
+                  {"kind": "interactive"}, {"kind": None}, {"conf": dict(cfg, stop_leftover=False)}):
+            calls, told = leftover(**k)
+            assert not calls and len(told) == 1 and "還有舊對話" in told[0], (k, calls, told)
+        for k in ({"startedAt": (now - 60) * 1000}, {"cwd": "C:\\other"}, {"kind": "daemon"}, {"conf": dict(cfg, ai="codex")}):
+            assert leftover(**k) == ([], []), k
+        calls, told = leftover(ok=False)                                          # it did not stop: told, not tried again
+        assert calls == [OLD[:8]] and len(told) == 1 and "還有舊對話" in told[0] and 300 in starts, (calls, told)
+        assert leftover(ok=False, keep_state=True, at=now + 60) == ([], [])
+        assert leftover(ok=False, keep_state=True, at=now + 2 * LEFTOVER_EVERY) == ([], [])
+        leftover(status="busy")                                                   # told while busy, stopped once idle
+        assert leftover(keep_state=True, at=now + 60) == ([], [])                 # not before the next hourly look
+        assert leftover(keep_state=True, at=now + LEFTOVER_EVERY)[0] == [OLD[:8]]
+        agent_pid_now[0] = None                                                   # which one is the AI's is not known
+        assert leftover() == ([], [])
+        selftest_statusline(d)
+    finally:
+        shutil.rmtree(d)
+        (CTX, CTX_STATE, CFG, WATCHDOG_LOG, FRESH, SESSION_STATUS, SESSIONS,
+         tg, tell_ai_out, restart_agent, agent_pid, process_info, process_parents, claude_stop, LEFTOVER_GONE) = saved
+
+
+def selftest_statusline(d):
+    """runs the real statusline.sh with made-up input (skipped where the file, Git's bash or jq is not there)"""
+    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "statusline.sh")
+    roots = [os.path.join(os.environ[k], *sub) for k, sub in (("ProgramFiles", ("Git",)), ("LOCALAPPDATA", ("Programs", "Git")))
+             if os.environ.get(k)]
+    bash = next((p for p in (os.path.join(r, "bin", "bash.exe") for r in roots) if os.path.exists(p)), None)
+    agent = os.path.join(d, "agent")
+    folder = os.path.join(agent, "session-status")
+
+    def run(args, text=""):
+        return subprocess.run([bash] + args, input=text.encode("utf-8"), capture_output=True, timeout=60,
+                              creationflags=CREATE_NO_WINDOW,
+                              env=dict(os.environ, AGENT_SETUP_AGENT_DIR=agent.replace("\\", "/")))
+    if not (bash and os.path.exists(script)) or run(["-c", 'PATH="$HOME/bin:$PATH"; command -v jq']).returncode:
+        print("statusline.sh: not tested here (no script, bash or jq)")
+        return
+
+    def draw(sid, used, seven=12):
+        r = run([script.replace("\\", "/")], json.dumps({
+            "session_id": sid, "transcript_path": "C:\\x\\%s.jsonl" % used, "model": {"display_name": "M"},
+            "context_window": {"used_percentage": used},
+            "rate_limits": {"seven_day": {"used_percentage": seven, "resets_at": 1800000000}}}))
+        assert r.returncode == 0 and not r.stderr and "%d%%" % used in r.stdout.decode("utf-8"), r
+    draw("aaaaaaaa-0001", 82)
+    assert not os.path.exists(agent)                                              # no agent folder: shown, nothing written
+    os.makedirs(folder)
+    stale = os.path.join(folder, "stale-0001.json")
+    for name, age in ((stale, 5), (os.path.join(folder, "recent-01.json"), 1)):
+        open(name, "w").close()
+        os.utime(name, (time.time() - age * 86400,) * 2)
+    draw("aaaaaaaa-0001", 82)
+    draw("bbbbbbbb-0002", 8)
+    for odd in ("../evil-0001", "short", "a" * 65, "has space 1", "aaaaaaaa\nbbbb", None, 12345678):
+        draw(odd, 50)
+    assert sorted(os.listdir(folder)) == ["aaaaaaaa-0001.json", "bbbbbbbb-0002.json", "recent-01.json"], os.listdir(folder)
+    assert sorted(os.listdir(agent)) == ["context.json", "quota.json", "session-status"], os.listdir(agent)
+    a, b = (load_json(os.path.join(folder, n), {}) for n in ("aaaaaaaa-0001.json", "bbbbbbbb-0002.json"))
+    assert (a["used"], a["session"], a["transcript"], b["used"]) == (82, "aaaaaaaa-0001", "C:\\x\\82.jsonl", 8), (a, b)
+    assert a["seven_day"] == 12 and a["resets_at"] == 1800000000 and abs(a["ts"] - time.time()) < 300, a
+    assert load_json(os.path.join(agent, "context.json"), {})["used"] == 50       # the shared files as before
 
 
 def selftest_remote_control():
