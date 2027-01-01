@@ -1,7 +1,7 @@
 {
-  "version": "e41fe5cf549137f7a14efdb2ce331c0ccd12be7d",
+  "version": "4e2153880ee4e6b51cde0678a5f026f90cb8831c",
   "files": {
-    "tgterm.py": "6a9958e2be338173a541a2845097a72a18218e5ee25bda9428ba46fba66076ed",
+    "tgterm.py": "8a7a03d222b622885ee03c4e9fde9b6d76ac192c586d904eedb9d19c4d15ed3c",
     "winsend.py": "0089b099a5196819cb891a6339dc03508f23204743adaff4517979e8295e5fa1",
     "skills/winsend/SKILL.md": "1f52e2fc29145ab7fa1ca4ac1a39eac9910b5b49306cce2716e452ffd7ada891",
     "skills/memory-rag/SKILL.md": "21a521973b965eb624b0a1853e01299aefadbc1a2d793ca3bd3ac8cd6fb0de55",
@@ -18,11 +18,13 @@
     "skills/alarm-system/SKILL.md": "93768832ac6e7934dec7a09b911ba568f8e7bfc7379827c534467169dc7b6cf7",
     "skills/watchdog-alert/SKILL.md": "9e581cee142485368943405746d44d29170c69cf87c93f9785af03d772b4f8e9",
     "rules-sections.md": "c7980a6ed4ecbcce66515ee2a16bfa69fb3b81eb2e01b4864ee66df50f4b3d4e",
-    "statusline.sh": "5b7ad1eb2efe29e3b36fa7ae0fcbbd97b41da3801ab38cf89ec8563b7acaf90c",
+    "statusline.sh": "3ca663217a18cffc0b713dc8e7fb8c3072e987926583ce5ff62908f54508e633",
     "hooks/subagent-model-required.py": "e84daae1116bb1001d8f989010d0aa683183032c18c6d7c8ed4ee587a4d9091d"
   },
   "known": {
     "tgterm.py": [
+      "8a7a03d222b622885ee03c4e9fde9b6d76ac192c586d904eedb9d19c4d15ed3c",
+      "fd78c698dc5445331d9f2a441e9bdb354d28067e26457a424974c47bb6353c4a",
       "6a9958e2be338173a541a2845097a72a18218e5ee25bda9428ba46fba66076ed",
       "9d5bb22fab895c4573b9ac7aea89bc42858f0a38538eaf0397d1d6611f6c4b4c",
       "fae4151d12068dcbcbb712e25269321beca1f5ab5de05e7773e77460619a9f75",
@@ -118,6 +120,7 @@
       "44da2b347ad828eb775de75b66e3097d9bb8e6eb5bed399ea66059ea5bf49bd5"
     ],
     "statusline.sh": [
+      "3ca663217a18cffc0b713dc8e7fb8c3072e987926583ce5ff62908f54508e633",
       "5b7ad1eb2efe29e3b36fa7ae0fcbbd97b41da3801ab38cf89ec8563b7acaf90c",
       "4749f9a2e3a0581153758070a743f34d923c634ff7aa7eed716e5fa6fb8cb659",
       "6752be8b23865fac204289828905ac0d0ceaad93fa89cb87fed197a6bc54bd21",
@@ -135,10 +138,8 @@
     "uiautomation"
   ],
   "notes": [
-    "AI 的視窗自己重開後會縮到工作列，不擋你的畫面；要看它，點工作列上的圖示（剛裝好的第一個小時不會縮，方便登入）",
-    "不想要它縮：在 Telegram 打 /縮小 關；要再開就打 /縮小 開",
-    "視窗萬一跑到螢幕外面，1 分鐘內會自己拉回來",
-    "狀態列的思考等級縮短成「🧠 max」這樣，視窗窄也看得到",
-    "修好：先傳過文字、再傳影片給 AI，影片可能打不開"
+    "修正：電腦上有舊的背景對話沒關時，AI 會把它的上下文用量當成自己的，一直重開新對話。現在只看主視窗自己的用量",
+    "新功能：上一個視窗留下的舊背景對話，閒滿 2 小時會自動關掉並通知你一次（內容不會刪，還能接回）；還在做事的、你自己另外開的視窗不會關，只提醒一次",
+    "保護：2 小時內已經自動換過 2 次新對話，第 3 次會先停下來問你，免得白燒額度；要繼續就打 /上下文 開"
   ]
 }
