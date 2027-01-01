@@ -1457,6 +1457,7 @@ CTX_COOLDOWN = 30 * 60                                 # after a restart: nothin
 CTX_FAIL_WAIT = 10 * 60                                # the note could not be typed: try again this much later
 CTX_FAILS = 3                                          # ...this many times in a row, then tell the owner
 CTX_LOOP, CTX_LOOP_MAX = 2 * 3600, 2                   # this many automatic restarts within 2 hours, then stop
+CTX_LOCK_WAIT = 5000                                   # ms /上下文 開 waits for the watchdog's round
 LEFTOVER_EVERY = 3600                                  # look for older conversations this often (and after a restart)
 LEFTOVER_IDLE = 2 * 3600                               # stop a background one only when it did nothing for this long
 LEFTOVER_GONE = 10                                     # seconds its process gets to end after `claude stop`
@@ -1792,7 +1793,7 @@ def _ctx_watch(cfg, now=None):
         log("context: %d automatic restarts within %d hours, stopped" % (len(restarts), CTX_LOOP // 3600), WATCHDOG_LOG)
         ctx_notify(cfg, "⚠️ %s 在 %d 小時內已經自動換了 %d 次新對話，現在又顯示 %.0f%%，可能是數字讀錯了，先停止自動重開，免得白燒額度。\n"
                         "%s 之後會自己恢復；要現在就繼續：/上下文 開"
-                        % (name, CTX_LOOP // 3600, len(restarts), used if used is not None else st.get("used") or threshold,
+                        % (name, CTX_LOOP // 3600, len(restarts), used if used is not None else before.get("used") or threshold,
                            time.strftime("%m/%d %H:%M", time.localtime(stopped))), quiet=False)
     elif action == "remind":
         if ctx_tell(remind_handoff_text(cfg, used)):
@@ -1892,9 +1893,11 @@ def context_command(cfg, arg=""):
         disk["context_restart"] = cfg["context_restart"] = low in ON_WORDS
         save_json(CFG, disk)
         if disk["context_restart"]:                     # also starts over after "restarted too often"
-            with named_lock("Local\\agent-context", wait=5000):
+            with named_lock("Local\\agent-context", wait=CTX_LOCK_WAIT) as lock:
                 st = load_json(CTX_STATE, None)
                 if isinstance(st, dict) and ("restarts" in st or "stopped_until" in st):
+                    if not lock.owned:                  # the watchdog is at it and would write the old state back
+                        return "上下文自動交接：設定已開啟，但現在正在換對話，請 1 分鐘後再打一次 /上下文 開。"
                     save_json(CTX_STATE, {k: v for k, v in st.items() if k not in ("restarts", "stopped_until")})
         return ("上下文自動交接：已開啟（用到 %d%% 會請 AI 寫交接，寫好後自動開新對話接著做）。" % ctx_threshold(cfg)
                 if disk["context_restart"] else "上下文自動交接：已關閉（滿了也不會自動重開）。要再開：/上下文 開")
@@ -4637,9 +4640,32 @@ def selftest_sessions():
         os.utime(tr, (t - 300, t - 300))
         ctx_watch(cfg, t + 60)
         assert len(restarts) == 3 and len(notes("先停止自動重開")) == 2
-        # /上下文 開 starts over at once
+        # the same with an old number in the status file: the note shows the one it was reminded at, not the threshold
+        save_json(CTX_STATE, {"phase": "reminded", "reminded_at": t, "used": 93, "host": starts[100], "restarts": [t - 60, t - 30]})
+        status(MAIN, 82, t - 15 * 60)
+        os.utime(tr, (t - 300, t - 300))
+        ctx_watch(cfg, t + 60)
+        assert len(restarts) == 3 and len(notes("先停止自動重開")) == 3 and "93%" in notes("先停止自動重開")[-1]["text"], sent[-1]
+        # /上下文 開 while the watchdog holds the lock: nothing written, the owner is told to try again
         save_json(CFG, dict(cfg))
         save_json(CTX_STATE, dict(saved_st, stopped_until=time.time() + 999))
+        held, release = threading.Event(), threading.Event()
+
+        def hold():
+            with named_lock("Local\\agent-context"):
+                held.set()
+                release.wait(20)
+        holder = threading.Thread(target=hold, daemon=True)
+        holder.start()
+        assert held.wait(5)
+        globals()["CTX_LOCK_WAIT"] = 50
+        try:
+            assert "1 分鐘後再打一次" in context_command(load_cfg(), "開") and "暫停中" in ctx_line(cfg)
+        finally:
+            globals()["CTX_LOCK_WAIT"] = 5000
+            release.set()
+            holder.join(5)
+        # /上下文 開 starts over at once
         assert "暫停中" in ctx_line(cfg)
         assert "已開啟" in context_command(load_cfg(), "開") and "暫停中" not in ctx_line(cfg)
         assert load_json(CTX_STATE, {}) == {k: v for k, v in saved_st.items() if k not in ("restarts", "stopped_until")}
